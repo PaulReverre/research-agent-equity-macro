@@ -172,24 +172,26 @@ def save_latex_report(
 
         # ── Pre-process body: replace '---' HR separators to prevent YAML parse errors ──
         # Pandoc parses any `---` block that follows a blank line as a YAML metadata
-        # block — not just the front matter.  When the body contains the standard
-        # '\n\n---\n\n' section separator, pandoc tries to parse the following content
-        # as YAML.  Markdown like `**Rating:** Buy` is then seen as a YAML alias
-        # (`*` must be followed by alphanumeric) → "YAML parse exception: while scanning
-        # an alias: did not find expected alphabetic or numeric character".
+        # block — not just the front matter.  When the body contains '\n\n---\n'
+        # (blank-line-preceded ---), pandoc tries to parse the following content as
+        # YAML.  Markdown like `**Rating:** Buy` is then seen as a YAML alias
+        # (`*` must be followed by alphanumeric) → "YAML parse exception at line 3".
         #
         # Fix: find where the canonical YAML front matter ends and replace all
-        # '\n\n---\n\n' separators in the BODY with '\n\n- - -\n\n'.  The
-        # '- - -' form is a valid Markdown horizontal rule (CommonMark spec) that
-        # pandoc converts to \begin{center}\rule{...}\end{center} in LaTeX output
-        # but does NOT trigger YAML metadata parsing.
+        # '\n\n---\n' separators in the BODY with '\n\n- - -\n'.  The '- - -' form
+        # is a valid Markdown horizontal rule (CommonMark spec) that pandoc converts
+        # to \begin{center}\rule{...}\end{center} in LaTeX output but does NOT
+        # trigger YAML metadata parsing.  Using '\n\n---\n' (single trailing newline)
+        # rather than '\n\n---\n\n' catches both '\n\n---\n\n' (blank line after)
+        # and '\n\n---\n## Heading' (no blank line after, e.g. the meta-block
+        # separator that precedes the Executive Summary).
         _pandoc_md = md_content
         _yaml_fm_end = _pandoc_md.find('\n---\n', 4)  # find closing --- of front matter
         if _yaml_fm_end != -1:
             _body_split = _yaml_fm_end + 5  # skip past '\n---\n'
             _pandoc_md = (
                 _pandoc_md[:_body_split]
-                + _pandoc_md[_body_split:].replace('\n\n---\n\n', '\n\n- - -\n\n')
+                + _pandoc_md[_body_split:].replace('\n\n---\n', '\n\n- - -\n')
             )
 
         for _pandoc_attempt in range(1, _PANDOC_MAX_RETRIES + 1):
@@ -201,7 +203,13 @@ def save_latex_report(
                     f.write(_pandoc_md)
 
                 result = subprocess.run(
-                    ["pandoc", md_path, "--standalone", "-o", tex_path],
+                    # See save_pdf_report: disable whitespace/grid table detection so
+                    # aligned prose isn't mis-parsed as a table; keep pipe_tables.
+                    [
+                        "pandoc", md_path,
+                        "--from=markdown-simple_tables-multiline_tables-grid_tables",
+                        "--standalone", "-o", tex_path,
+                    ],
                     capture_output=True,
                     text=True,
                     timeout=120,
@@ -259,6 +267,381 @@ def save_latex_report(
             "report_type": report_type,
             "identifier": identifier,
         }
+
+
+_REPORT_CSS = """
+/* ═══════════════════════════════════════════════════════
+   AI Research Pipeline — Professional Research Report PDF
+   ═══════════════════════════════════════════════════════ */
+
+/* ── Page geometry ─────────────────────────────────────── */
+@page {
+    size: letter;
+    margin: 1in 0.9in 1.15in 0.9in;
+    @bottom-center {
+        content: counter(page) " of " counter(pages);
+        font-size: 8.5pt;
+        color: #8a8a8a;
+        font-family: "Liberation Sans", Arial, sans-serif;
+    }
+    @top-right {
+        content: "AI Research Pipeline  ·  Confidential";
+        font-size: 7.5pt;
+        color: #b0b8c8;
+        font-family: "Liberation Sans", Arial, sans-serif;
+    }
+}
+/* First page: cover — suppress running header/footer */
+@page :first {
+    margin: 0;
+    @top-right   { content: ""; }
+    @bottom-center { content: ""; }
+}
+/* Second page: TOC — suppress running header */
+@page :nth(2) {
+    @top-right { content: ""; }
+}
+
+/* ── Cover page (pandoc header#title-block-header) ─────── */
+header#title-block-header {
+    background-color: #0b1d40;
+    color: #ffffff;
+    padding: 2in 1in 1.5in 1in;
+    min-height: 11in;
+    box-sizing: border-box;
+    page-break-after: always;
+    display: block;
+}
+header#title-block-header .title {
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 26pt;
+    font-weight: 700;
+    color: #ffffff;
+    border: none;
+    margin: 0 0 16pt 0;
+    padding: 0;
+    line-height: 1.25;
+    letter-spacing: -0.3pt;
+}
+header#title-block-header .subtitle {
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 13pt;
+    color: #8db4d8;
+    margin: 0 0 8pt 0;
+}
+header#title-block-header .date {
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 11pt;
+    color: #7a9fc0;
+    margin-top: 10pt;
+    display: block;
+}
+header#title-block-header::after {
+    content: "Produced by AI Research Pipeline. For informational purposes only. Not investment advice.";
+    display: block;
+    margin-top: 4in;
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 8pt;
+    color: #5c7ea0;
+    font-style: italic;
+    border-top: 1px solid #1e3f70;
+    padding-top: 10pt;
+}
+
+/* ── Table of contents (pandoc nav#TOC) ────────────────── */
+nav#TOC {
+    page-break-after: always;
+    margin: 40pt 0 0 0;
+    padding: 0;
+}
+nav#TOC::before {
+    content: "Table of Contents";
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 15pt;
+    font-weight: 700;
+    color: #0b1d40;
+    border-bottom: 2px solid #0b1d40;
+    display: block;
+    margin-bottom: 14pt;
+    padding-bottom: 6pt;
+}
+nav#TOC ul {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+nav#TOC > ul > li {
+    margin: 5pt 0;
+    font-size: 10pt;
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-weight: 600;
+    color: #0b1d40;
+}
+nav#TOC > ul > li > ul {
+    margin: 3pt 0 2pt 0;
+    padding-left: 16pt;
+}
+nav#TOC > ul > li > ul > li {
+    margin: 2pt 0;
+    font-size: 9.5pt;
+    font-weight: 400;
+    color: #3a4a6a;
+}
+nav#TOC a {
+    color: inherit;
+    text-decoration: none;
+}
+
+/* ── Body text ─────────────────────────────────────────── */
+body {
+    font-family: "Liberation Serif", "Times New Roman", Georgia, serif;
+    font-size: 10.5pt;
+    line-height: 1.72;
+    color: #1c1c1c;
+}
+
+/* ── Headings ──────────────────────────────────────────── */
+h1 {
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 17pt;
+    font-weight: 700;
+    color: #0b1d40;
+    border-bottom: 2.5px solid #0b1d40;
+    padding-bottom: 6pt;
+    margin-top: 30pt;
+    margin-bottom: 10pt;
+    page-break-after: avoid;
+    orphans: 4;
+}
+h2 {
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 12.5pt;
+    font-weight: 700;
+    color: #0b1d40;
+    border-bottom: 1px solid #c2ccdf;
+    padding-bottom: 3pt;
+    margin-top: 22pt;
+    margin-bottom: 7pt;
+    page-break-after: avoid;
+    orphans: 3;
+}
+h3 {
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 10.5pt;
+    font-weight: 600;
+    color: #1b3a72;
+    margin-top: 16pt;
+    margin-bottom: 4pt;
+    page-break-after: avoid;
+}
+h4 {
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 9.5pt;
+    font-weight: 600;
+    color: #2a4d8c;
+    text-transform: uppercase;
+    letter-spacing: 0.5pt;
+    margin-top: 12pt;
+    margin-bottom: 3pt;
+    page-break-after: avoid;
+}
+h5, h6 {
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-size: 9pt;
+    font-weight: 600;
+    color: #3a5a90;
+    margin-top: 10pt;
+    margin-bottom: 2pt;
+    page-break-after: avoid;
+}
+
+/* ── Paragraphs & lists ────────────────────────────────── */
+p { margin: 0 0 7pt 0; orphans: 3; widows: 3; }
+ul, ol { margin: 0 0 8pt 0; padding-left: 18pt; }
+li { margin-bottom: 3pt; }
+li > ul, li > ol { margin-top: 2pt; margin-bottom: 0; }
+
+/* ── Tables ────────────────────────────────────────────── */
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 12pt 0 18pt 0;
+    font-size: 9.5pt;
+    font-family: "Liberation Sans", Arial, sans-serif;
+    page-break-inside: avoid;
+}
+thead tr {
+    background-color: #0b1d40;
+    color: #ffffff;
+}
+th {
+    padding: 5pt 9pt;
+    text-align: left;
+    font-weight: 600;
+    letter-spacing: 0.2pt;
+    border: none;
+}
+td {
+    padding: 4pt 9pt;
+    border-bottom: 1px solid #dde4ef;
+    vertical-align: top;
+}
+tr:nth-child(even) td { background-color: #f3f6fb; }
+tbody tr:last-child td { border-bottom: 1.5px solid #b0bcd8; }
+tfoot tr td {
+    background-color: #e6eaf5;
+    font-weight: 600;
+    border-top: 1.5px solid #0b1d40;
+}
+
+/* ── Code & preformatted ───────────────────────────────── */
+code {
+    font-family: "Liberation Mono", "Courier New", monospace;
+    font-size: 8.8pt;
+    background: #eef0f8;
+    padding: 1pt 4pt;
+    border-radius: 2pt;
+    color: #243260;
+}
+pre {
+    background: #eef0f8;
+    padding: 9pt 12pt;
+    border-left: 3.5pt solid #0b1d40;
+    font-size: 8.5pt;
+    page-break-inside: avoid;
+    margin: 10pt 0 12pt 0;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    border-radius: 0 3pt 3pt 0;
+}
+pre > code { background: none; padding: 0; border-radius: 0; color: inherit; }
+
+/* ── Blockquotes — callout / highlight boxes ───────────── */
+blockquote {
+    background-color: #f0f4fb;
+    border-left: 4pt solid #1a3d7c;
+    margin: 10pt 0 12pt 0;
+    padding: 8pt 14pt;
+    color: #1a1a1a;
+    font-style: normal;
+    border-radius: 0 3pt 3pt 0;
+    page-break-inside: avoid;
+}
+blockquote p { margin: 0 0 5pt 0; font-size: 10.5pt; }
+blockquote p:last-child { margin: 0; }
+blockquote strong { color: #0b1d40; }
+
+/* ── Horizontal rules ──────────────────────────────────── */
+hr {
+    border: none;
+    border-top: 1px solid #c2ccdf;
+    margin: 18pt 0;
+}
+
+/* ── Links ─────────────────────────────────────────────── */
+a { color: #1a4fa0; text-decoration: none; }
+
+/* ── Inline emphasis ───────────────────────────────────── */
+strong { font-weight: 700; }
+em { font-style: italic; color: #2a2a2a; }
+
+/* ── Run metadata line (italic small text at top of body) ─ */
+body > p:first-of-type > em {
+    font-size: 8.5pt;
+    color: #888;
+    font-family: "Liberation Sans", Arial, sans-serif;
+    font-style: normal;
+}
+"""
+
+
+def save_pdf_report(
+    md_content: str,
+    report_type: str,
+    identifier: str,
+    timestamp: str,
+) -> dict:
+    """
+    Convert a Markdown report to PDF using pandoc (md → HTML) + weasyprint (HTML → PDF)
+    and save it to GCS alongside the .md file.
+
+    The PDF uses a professional research-report stylesheet embedded via _REPORT_CSS.
+    The LaTeX-specific header-includes in the YAML front matter are silently ignored
+    by pandoc when targeting HTML output.
+    """
+    try:
+        from weasyprint import HTML as _WeasyHTML
+    except ImportError:
+        return {"saved": False, "error": "weasyprint not installed"}
+
+    try:
+        # Reuse the same --- HR fix as save_latex_report to avoid YAML parse errors.
+        # Use '\n\n---\n' (single trailing newline) to catch both '\n\n---\n\n' and
+        # '\n\n---\n## Heading' (e.g. the meta-block separator before Executive Summary).
+        _pandoc_md = md_content
+        _yaml_fm_end = _pandoc_md.find('\n---\n', 4)
+        if _yaml_fm_end != -1:
+            _body_split = _yaml_fm_end + 5
+            _pandoc_md = (
+                _pandoc_md[:_body_split]
+                + _pandoc_md[_body_split:].replace('\n\n---\n', '\n\n- - -\n')
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            md_path = os.path.join(tmpdir, "report.md")
+            css_path = os.path.join(tmpdir, "report.css")
+            html_path = os.path.join(tmpdir, "report.html")
+            pdf_path = os.path.join(tmpdir, "report.pdf")
+
+            with open(md_path, "w", encoding="utf-8") as f:
+                f.write(_pandoc_md)
+            with open(css_path, "w", encoding="utf-8") as f:
+                f.write(_REPORT_CSS)
+
+            result = subprocess.run(
+                [
+                    "pandoc", md_path,
+                    # Disable whitespace/grid table detection. pandoc's default reader
+                    # mis-parses aligned prose (e.g. the Executive Summary's short
+                    # consecutive lines) as a multiline_table, slicing text at fixed
+                    # character columns. pipe_tables (explicit | + |---|) stay enabled,
+                    # so the genuine cost/breakdown tables still render.
+                    "--from=markdown-simple_tables-multiline_tables-grid_tables",
+                    "--standalone", "--embed-resources",
+                    f"--css={css_path}",
+                    "--to=html5",
+                    "--toc",
+                    "--toc-depth=2",
+                    "--number-sections",
+                    "-o", html_path,
+                ],
+                capture_output=True, text=True, timeout=120,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"pandoc HTML conversion failed: {result.stderr.strip()}")
+
+            _WeasyHTML(filename=html_path).write_pdf(pdf_path)
+
+            with open(pdf_path, "rb") as f:
+                pdf_bytes = f.read()
+
+        client = gcs.Client()
+        bucket = client.bucket(_get_bucket())
+        blob_name = f"{report_type}/{identifier}/{timestamp}.pdf"
+        blob = bucket.blob(blob_name)
+        blob.upload_from_string(pdf_bytes, content_type="application/pdf")
+
+        return {
+            "saved": True,
+            "bucket": _get_bucket(),
+            "path": blob_name,
+            "gcs_uri": f"gs://{_get_bucket()}/{blob_name}",
+            "size_bytes": len(pdf_bytes),
+        }
+
+    except Exception as e:
+        print(f"ERROR: save_pdf_report failed for {report_type}/{identifier}: {e}")
+        return {"saved": False, "error": str(e)}
 
 
 def save_run_metadata(metadata: dict, run_id: str) -> dict:

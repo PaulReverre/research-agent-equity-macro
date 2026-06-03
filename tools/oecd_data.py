@@ -21,6 +21,7 @@ import datetime
 import logging
 import urllib.request
 import urllib.parse
+from typing import Optional
 
 from tools.http_client import handle_api_errors
 
@@ -131,7 +132,7 @@ def _parse_cli_rows(rows: list[dict]) -> dict:
 
 @handle_api_errors("OECD get_oecd_leading_indicators")
 def get_oecd_leading_indicators(
-    countries: list = None,
+    countries: Optional[list[str]] = None,
     months_back: int = 24,
 ) -> dict:
     """
@@ -206,7 +207,7 @@ def get_oecd_leading_indicators(
 
 @handle_api_errors("OECD get_oecd_economic_outlook")
 def get_oecd_economic_outlook(
-    countries: list = None,
+    countries: Optional[list[str]] = None,
     years_back: int = 2,
 ) -> dict:
     """

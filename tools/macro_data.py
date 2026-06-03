@@ -148,7 +148,7 @@ def get_series(
     }
 
 
-def get_multiple_series(series_ids: list) -> dict:
+def get_multiple_series(series_ids: list[str]) -> dict:
     """
     Fetch multiple FRED series at once. Returns a dictionary keyed by series ID.
 

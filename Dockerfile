@@ -11,8 +11,11 @@ WORKDIR /app
 
 # Install system dependencies (ca-certificates for HTTPS requests)
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates pandoc && \
-    rm -rf /var/lib/apt/lists/*
+    apt-get install -y --no-install-recommends \
+        ca-certificates pandoc \
+        libpango-1.0-0 libpangoft2-1.0-0 libgdk-pixbuf-2.0-0 \
+        shared-mime-info fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
 
 # Copy dependency file first (allows Docker to cache this layer)
 COPY requirements.txt .

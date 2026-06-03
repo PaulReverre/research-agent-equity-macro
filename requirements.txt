@@ -17,9 +17,13 @@ google-cloud-secret-manager>=2.20.0  # Secret Manager (for API keys)
 # ── Web framework ──────────────────────────────────────────
 fastapi>=0.110.0                      # Web framework
 uvicorn[standard]>=0.27.0            # ASGI server for FastAPI
+python-multipart>=0.0.9              # Required by FastAPI for HTML form parsing
 
 # ── Configuration ──────────────────────────────────────────
 pyyaml>=6.0.1                         # YAML config file parsing
+
+# ── PDF generation ─────────────────────────────────────────
+weasyprint>=62.0                      # HTML → PDF (used with pandoc for report downloads)
 
 # ── Standard library dependencies (no install needed, listed for clarity)
 # json, math, datetime, os, pathlib, urllib — all built into Python 3.11+

@@ -27,7 +27,7 @@ import yaml
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse
 
 # ── Suppress known-benign SDK warnings ────────────────────────────────────────
@@ -39,6 +39,12 @@ from fastapi.responses import HTMLResponse, JSONResponse
 # noise on every agent step that uses tools. Suppress at WARNING level; ERROR and
 # above from this logger are still visible.
 logging.getLogger("google_genai.types").setLevel(logging.ERROR)
+
+# "Failed to detach context" + GeneratorExit tracebacks come from opentelemetry's
+# context management during ADK async-generator cleanup. They are harmless ADK
+# internals — pipeline results are unaffected. Silence at the source logger so
+# neither the message nor its exc_info traceback reaches Cloud Run logs.
+logging.getLogger("opentelemetry.context").setLevel(logging.CRITICAL)
 
 # ── Load configuration ─────────────────────────────────────────────────────────
 
@@ -75,6 +81,58 @@ app = FastAPI(
 # Prevents duplicate runs when a browser retries after a dropped connection.
 _active_run_topics: set[str] = set()
 
+# ── Per-run status store ────────────────────────────────────────────────────────
+# Tracks live pipeline status for GET /status/{run_id} polling.
+# In-memory: fast for same-instance polls (typical case on Cloud Run).
+# Also written to GCS so a different instance can serve the status response
+# if Cloud Run routes the poll to a different container.
+_run_status: dict[str, dict] = {}
+
+
+def _status_gcs_key(run_id: str) -> str:
+    return f"status/{run_id}.json"
+
+
+def _write_status_gcs(run_id: str, payload: dict) -> None:
+    """Write a small status JSON to GCS — fire-and-forget, never raises."""
+    try:
+        import json
+        from google.cloud import storage as _gcs
+        client = _gcs.Client()
+        bucket = client.bucket(_BUCKET)
+        blob   = bucket.blob(_status_gcs_key(run_id))
+        blob.upload_from_string(json.dumps(payload), content_type="application/json")
+    except Exception as exc:
+        logger.warning("[%s] Could not write status to GCS: %s", run_id, exc)
+
+
+def _read_status_gcs(run_id: str) -> dict | None:
+    """Read status JSON from GCS. Returns None if not found."""
+    try:
+        import json
+        from google.cloud import storage as _gcs
+        client = _gcs.Client()
+        bucket = client.bucket(_BUCKET)
+        blob   = bucket.blob(_status_gcs_key(run_id))
+        if not blob.exists():
+            return None
+        return json.loads(blob.download_as_text())
+    except Exception:
+        return None
+
+
+def _update_status(run_id: str, stage: str, pct: int, extra: dict | None = None) -> None:
+    """Update in-memory status and persist to GCS. Called during pipeline execution."""
+    payload = {
+        **(_run_status.get(run_id) or {}),
+        "status": "running",
+        "stage":  stage,
+        "pct":    pct,
+        **(extra or {}),
+    }
+    _run_status[run_id] = payload
+    _write_status_gcs(run_id, payload)
+
 # ── Import agents and tools ────────────────────────────────────────────────────
 
 from agents.team import (
@@ -89,6 +147,8 @@ from agents.team import (
     valuation_analyst,
     quant_modeler_equity,
     earnings_quality_agent,
+    earnings_call_analyst,
+    industry_research_agent,
     report_compiler,
     macro_data_agent,
     macro_source_validator,
@@ -100,7 +160,7 @@ from agents.team import (
     fact_checker,
     review_agent,
 )
-from tools.storage import save_report, save_run_metadata, list_reports, save_latex_report
+from tools.storage import save_report, save_run_metadata, list_reports, save_latex_report, save_pdf_report
 from tools.deep_research import run_deep_research, parse_synthesis_document
 from tools.news_api import get_company_news_newsapi, get_topic_news_newsapi
 from tools.openfigi_data import get_figi_mapping
@@ -128,6 +188,8 @@ _DEFAULT_TIMEOUT                 = _TIMEOUTS.get("default",                     
 _DATA_HARVESTER_TIMEOUT          = _TIMEOUTS.get("data_harvester",               720)  # 12 min
 _MACRO_DATA_AGENT_TIMEOUT        = _TIMEOUTS.get("macro_data_agent",             540)  # 9 min
 _EARNINGS_QUALITY_TIMEOUT        = _TIMEOUTS.get("earnings_quality",             360)  # 6 min
+_EARNINGS_CALL_TIMEOUT           = _TIMEOUTS.get("earnings_call_analyst",         180)  # 3 min (1 search only)
+_INDUSTRY_RESEARCH_TIMEOUT       = _TIMEOUTS.get("industry_research_agent",        360)  # 6 min (2 structured + 3 web)
 _COMPETITIVE_ANALYST_TIMEOUT     = _TIMEOUTS.get("competitive_analyst",          480)  # 8 min
 _FUNDAMENTAL_ANALYST_TIMEOUT     = _TIMEOUTS.get("fundamental_analyst",          720)  # 12 min (legacy)
 _FUNDAMENTAL_MARKET_TIMEOUT      = _TIMEOUTS.get("fundamental_analyst_market",   360)  # 6 min (split)
@@ -221,6 +283,10 @@ def _validate_secrets_at_startup() -> None:
         "REPORTS_BUCKET":           "GCS reports storage bucket",
         "GOOGLE_CLOUD_PROJECT":     "GCP project ID",
         "google-ai-api-key":        "Gemini Developer API key (Deep Research agent only)",
+        # Optional — tools degrade gracefully if absent
+        "TWELVE_DATA_KEY":          "[optional] Twelve Data — daily prices, forex, cross-asset (free: twelvedata.com/register)",
+        "EIA_API_KEY":              "[optional] EIA — energy prices, petroleum/gas inventories (free: eia.gov/opendata/register.php)",
+        "BLS_API_KEY":              "[optional] BLS — higher rate limit for employment/CPI data (free: data.bls.gov/registrationEngine)",
     }
     present, missing = [], []
     for env_var, description in required_keys.items():
@@ -625,6 +691,7 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
 
     loop = asyncio.get_running_loop()
     _sd_t0 = datetime.datetime.utcnow()
+    _update_status(run_id, "Step 1 — Gathering market data from 18+ APIs…", 5)
     logger.info("[%s] STEP 1a: Gathering structured data (18+ APIs in parallel — Finnhub, FMP, AV, Polygon, EDGAR)...", run_id)
 
     # ── Groups 1a–1d: Launch all parallel API groups at once ──────────────────
@@ -1264,6 +1331,7 @@ async def _run_equity_pipeline(topic: str, run_id: str,
         logger.info("[%s] No user context provided — skipping context_processor", run_id)
 
     # ── Step 1c: Data Harvester LLM — web search + Coverage Log only ─────────
+    _update_status(run_id, "Step 1 — Data Harvester: web search & coverage log…", 15)
     logger.info("[%s] STEP 1c: Data Harvester (web search + coverage log — ~5-10 min)...", run_id)
     data_output = await _run_agent(
         data_harvester,
@@ -1311,7 +1379,8 @@ async def _run_equity_pipeline(topic: str, run_id: str,
         enriched_context_note=enriched_context_note,
     )
 
-    logger.info("[%s] STEP 2: Running 6 analyst agents in parallel (~5-12 min)...", run_id)
+    _update_status(run_id, "Step 2 — 8 analyst agents running in parallel…", 30)
+    logger.info("[%s] STEP 2: Running 8 analyst agents in parallel (~5-12 min)...", run_id)
     _analyst_results = await asyncio.gather(
         _run_agent(fundamental_analyst_market,    _make_analyst_context("fundamental-market",     **_ctx), "fundamental-market",     run_id, timeout_seconds=_FUNDAMENTAL_MARKET_TIMEOUT,     run_stats=run_stats),
         _run_agent(fundamental_analyst_financials, _make_analyst_context("fundamental-financials", **_ctx), "fundamental-financials", run_id, timeout_seconds=_FUNDAMENTAL_FINANCIALS_TIMEOUT, run_stats=run_stats),
@@ -1319,13 +1388,46 @@ async def _run_equity_pipeline(topic: str, run_id: str,
         _run_agent(risk_analyst,                   _make_analyst_context("risk-analyst",           **_ctx), "risk-analyst",           run_id, timeout_seconds=_RISK_ANALYST_TIMEOUT,            run_stats=run_stats),
         _run_agent(valuation_analyst,              _make_analyst_context("valuation-analyst",      **_ctx), "valuation-analyst",      run_id, timeout_seconds=_VALUATION_ANALYST_TIMEOUT,       run_stats=run_stats),
         _run_agent(earnings_quality_agent,         _make_analyst_context("earnings-quality",       **_ctx), "earnings-quality",       run_id, timeout_seconds=_EARNINGS_QUALITY_TIMEOUT,        run_stats=run_stats),
+        _run_agent(
+            earnings_call_analyst,
+            (
+                f"EARNINGS CALL RESEARCH REQUEST\n"
+                f"Ticker: {topic}\n"
+                f"Company: {company_name}\n"
+                f"Run ID: {run_id}\n\n"
+                f"Search for and extract highlights from the most recent earnings call "
+                f"transcript for {company_name} ({topic})."
+            ),
+            "earnings-call",
+            run_id,
+            timeout_seconds=_EARNINGS_CALL_TIMEOUT,
+            run_stats=run_stats,
+        ),
+        _run_agent(
+            industry_research_agent,
+            (
+                f"INDUSTRY RESEARCH REQUEST\n"
+                f"Ticker: {topic}\n"
+                f"Company: {company_name}\n"
+                f"Run ID: {run_id}\n\n"
+                f"Produce the Industry Research section for {company_name} ({topic}). "
+                f"Focus on the industry-level landscape: cycle stage, structural forces, "
+                f"regulatory environment, innovation trends, macro sensitivities, and "
+                f"relevance to the target company. Do not cover company-specific financials."
+            ),
+            "industry-research",
+            run_id,
+            timeout_seconds=_INDUSTRY_RESEARCH_TIMEOUT,
+            run_stats=run_stats,
+        ),
         return_exceptions=True,
     )
-    logger.info("[%s] STEP 2: All 6 analysts complete — proceeding to quant modeler", run_id)
+    logger.info("[%s] STEP 2: All 8 analysts complete — proceeding to quant modeler", run_id)
 
     # Convert any exception results to placeholder strings (defense-in-depth)
     _analyst_labels = ["fundamental-market", "fundamental-financials", "competitive-analyst",
-                       "risk-analyst", "valuation-analyst", "earnings-quality"]
+                       "risk-analyst", "valuation-analyst", "earnings-quality",
+                       "earnings-call", "industry-research"]
     _processed = []
     for _lbl, _res in zip(_analyst_labels, _analyst_results):
         if isinstance(_res, Exception):
@@ -1343,6 +1445,8 @@ async def _run_equity_pipeline(topic: str, run_id: str,
             3: (risk_analyst,                  _RISK_ANALYST_TIMEOUT),
             4: (valuation_analyst,             _VALUATION_ANALYST_TIMEOUT),
             5: (earnings_quality_agent,        _EARNINGS_QUALITY_TIMEOUT),
+            6: (earnings_call_analyst,         _EARNINGS_CALL_TIMEOUT),
+            7: (industry_research_agent,       _INDUSTRY_RESEARCH_TIMEOUT),
         }
         for _retry_round in range(1, _MAX_ANALYST_RETRIES + 1):
             _failed_indices = [i for i, out in enumerate(_processed) if _is_placeholder(out)]
@@ -1380,7 +1484,8 @@ async def _run_equity_pipeline(topic: str, run_id: str,
                     logger.warning("[%s] %s retry-%d still placeholder", run_id, _rlbl, _retry_round)
 
     (fundamental_market_out, fundamental_financials_out,
-     competitive_out, risk_out, valuation_out, earnings_out) = _processed
+     competitive_out, risk_out, valuation_out, earnings_out,
+     earnings_call_out, industry_research_out) = _processed
 
     # Quality gate: flag runs where too many analysts returned placeholder output
     _placeholder_count = count_analyst_placeholders(_processed)
@@ -1389,7 +1494,7 @@ async def _run_equity_pipeline(topic: str, run_id: str,
     _quality_warning = ""
     if _placeholder_count > 3:
         _quality_warning = (
-            f"\n\n> ⚠️ **QUALITY WARNING**: {_placeholder_count}/6 analyst agents returned "
+            f"\n\n> ⚠️ **QUALITY WARNING**: {_placeholder_count}/8 analyst agents returned "
             f"placeholder outputs (timeout/rate-limit/error). This report is significantly "
             f"incomplete. Check the debug report for details.\n\n"
         )
@@ -1401,6 +1506,7 @@ async def _run_equity_pipeline(topic: str, run_id: str,
     # statements, SEC filings, news articles) can exceed 500K input tokens,
     # which causes the model to return 0 output tokens and error.
     # The quant agent only needs price/volume/metrics data — extract those sections.
+    _update_status(run_id, "Step 3 — Quant Modeler: indicators, charts & options data…", 65)
     logger.info("[%s] STEP 3: Quant Modeler (technical indicators, beta, VaR, risk metrics)...", run_id)
 
     # Sections the quant modeler actually needs (price, OHLCV, metrics, earnings)
@@ -1460,6 +1566,7 @@ async def _run_equity_pipeline(topic: str, run_id: str,
     # PIPELINE GATE: only reached after all 6 analysts AND quant modeler have completed.
     # Sanitise any error/timeout placeholders before passing to the compiler.
     # Raw placeholders cause the compiler to return 0 output tokens (model refusal).
+    _update_status(run_id, "Step 4 — Compiling 21-section report…", 75)
     logger.info("[%s] STEP 4: Report Compiler (assembling 21-section memo)...", run_id)
     compile_context = (
         f"REPORT COMPILATION REQUEST\n"
@@ -1480,6 +1587,10 @@ async def _run_equity_pipeline(topic: str, run_id: str,
         f"{_clean_for_compiler('Valuation Analyst', valuation_out)}\n\n"
         f"--- EARNINGS QUALITY & ALPHA SIGNALS ---\n"
         f"{_clean_for_compiler('Earnings Quality', earnings_out)}\n\n"
+        f"--- EARNINGS CALL HIGHLIGHTS ---\n"
+        f"{_clean_for_compiler('Earnings Call Analyst', earnings_call_out)}\n\n"
+        f"--- INDUSTRY RESEARCH ---\n"
+        f"{_clean_for_compiler('Industry Research Agent', industry_research_out)}\n\n"
         f"--- QUANT DASHBOARD ---\n"
         f"{_clean_for_compiler('Quant Modeler', quant_out)}\n"
     )
@@ -1590,13 +1701,30 @@ async def _run_equity_pipeline(topic: str, run_id: str,
         )
 
     # ── Step 6: Executive Summary (orchestrator writes it last, up to 3 attempts) ─
+    # Pass a compact extract rather than the full compiled report (~50K tokens).
+    # The orchestrator only needs: rating/fair-value/E[TR]/buy-trim bands/quality
+    # score/entry posture/decision gates/catalysts (all in valuation_out) plus the
+    # core thesis narrative and top risks. This cuts Pro input tokens by ~75–80%.
+    _update_status(run_id, "Step 5 — Review & quality check…", 88)
     logger.info("[%s] STEP 6: Executive Summary (orchestrator)...", run_id)
+    _thesis_excerpt = (
+        fundamental_market_out[:2000].rsplit('\n', 1)[0]
+        if len(fundamental_market_out) > 2000 else fundamental_market_out
+    )
+    _risk_excerpt = (
+        risk_out[:1500].rsplit('\n', 1)[0]
+        if len(risk_out) > 1500 else risk_out
+    )
     exec_context = (
         f"EXECUTIVE SUMMARY REQUEST\n"
         f"Ticker / Company: {topic} ({company_name})\n\n"
-        f"The full equity research report is below. Write only the Executive Summary "
-        f"section to appear at the very top of the final document.\n\n"
-        f"COMPILED REPORT:\n{compiled}"
+        f"Write only the Executive Summary section using the analyst outputs below. "
+        f"All required fields — rating, fair value, E[TR], buy/trim bands, quality "
+        f"score, entry posture, decision gates, and dated catalysts — are in the "
+        f"Valuation output. Use the thesis and risk excerpts for narrative context.\n\n"
+        f"--- VALUATION, SCENARIOS & DECISION GATES ---\n{valuation_out}\n\n"
+        f"--- INVESTMENT THESIS (excerpt) ---\n{_thesis_excerpt}\n\n"
+        f"--- KEY RISKS (excerpt) ---\n{_risk_excerpt}\n"
     )
     _MAX_EXEC_RETRIES = CONFIG.get("retry", {}).get("max_exec_summary_retries", 3)
     exec_summary = ""
@@ -1625,7 +1753,7 @@ async def _run_equity_pipeline(topic: str, run_id: str,
 
     # ── Assemble final report ──────────────────────────────────────────────────
     cost_section = format_cost_summary(run_stats) if run_stats is not None else ""
-    return f"{exec_summary}\n\n---\n\n{compiled}{review_notes_text}{cost_section}"
+    return f"{exec_summary}\n\n---\n\n{compiled}", review_notes_text, cost_section
 
 
 def _parse_mode_detector_output(raw: str) -> tuple[str, str]:
@@ -2194,7 +2322,7 @@ async def _run_macro_pipeline(topic: str, run_id: str,
         )
 
     cost_section = format_cost_summary(run_stats) if run_stats is not None else ""
-    return f"{compiled}{review_notes_text}{cost_section}"
+    return compiled, review_notes_text, cost_section
 
 
 # ── Top-level pipeline runner ──────────────────────────────────────────────────
@@ -2226,11 +2354,11 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
 
     try:
         if report_type == "equity":
-            final_report = await _run_equity_pipeline(
+            _compiled, _review_notes, _cost = await _run_equity_pipeline(
                 topic, run_id, user_context=user_context, run_stats=run_stats
             )
         else:
-            final_report = await _run_macro_pipeline(
+            _compiled, _review_notes, _cost = await _run_macro_pipeline(
                 topic, run_id,
                 user_context=user_context,
                 run_stats=run_stats,
@@ -2238,26 +2366,19 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
                 deep_dive=deep_dive,
             )
 
-        # ── Prepend pandoc/LaTeX YAML front matter ────────────────────────────
-        # This block is the FIRST thing in the saved .md file so pandoc treats
-        # it as document metadata.  It sets margins, font size, TOC, section
-        # numbering, and loads the LaTeX packages required for the tables and
-        # math that appear in the report body.
-        #
-        # Quick conversion commands:
-        #   PDF:  pandoc report.md --pdf-engine=xelatex -o report.pdf
-        #   .tex: pandoc report.md --standalone -o report.tex
-        #
-        # The title is built from the topic; the date comes from this run's
-        # start_time so it is always accurate regardless of how long the
-        # pipeline took.
+        # ── Build YAML front matter ────────────────────────────────────────────
+        # The .md file gets the full LaTeX-compatible YAML header (used by
+        # pandoc --pdf-engine=xelatex and save_latex_report).
+        # The PDF path (pandoc → HTML → WeasyPrint) gets a minimal YAML header
+        # — the LaTeX header-includes are silently ignored in HTML mode anyway,
+        # and stripping them keeps the HTML output cleaner.
         _yaml_date = start_time.strftime("%Y-%m-%d")
         if report_type == "equity":
             _yaml_title = f"{topic.upper()} — Equity Research Memo"
         else:
             _yaml_title = topic.replace("-", " ").title() + " — Macro Research Report"
 
-        # Build the YAML front-matter block.
+        # Full YAML header for the .md / .tex files (LaTeX-compatible).
         # header-includes must be a YAML list, not a literal block scalar (|).
         # Pandoc 3.x (Debian Bookworm) switched to HsYAML which is YAML-1.2
         # strict and rejects the block-scalar form with a "parse exception at
@@ -2295,7 +2416,23 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
         ]
         _yaml_header = "\n".join(_yaml_lines) + "\n"
 
+        # Minimal YAML header for the PDF path (pandoc → HTML → WeasyPrint).
+        # Omits LaTeX header-includes and geometry (handled by _REPORT_CSS).
+        _pdf_yaml_lines = [
+            "---",
+            f'title: "{_yaml_title_escaped}"',
+            f'date: "{_yaml_date}"',
+            'toc: true',
+            'toc-depth: 2',
+            'numbersections: true',
+            "---",
+            "",
+        ]
+        _pdf_yaml_header = "\n".join(_pdf_yaml_lines) + "\n"
+
         # ── Prepend run metadata block (topic, context, CP guidance) ──────────
+        # Included in the .md file for traceability; excluded from the PDF so
+        # the reader-facing report starts directly with the cover page.
         _meta_lines = [
             f"*Run ID: `{run_id}` · {report_type.capitalize()} report · "
             f"{datetime.datetime.utcnow().strftime('%Y-%m-%d')}*",
@@ -2331,7 +2468,7 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
         _meta_lines += ["---", ""]
         _meta_block = "\n".join(_meta_lines)
 
-        # ── Strip any LLM-generated YAML front matter ─────────────────────────
+        # ── Strip any LLM-generated YAML front matter from compiled content ───
         # Compilers occasionally emit their own `---...---` block despite the
         # explicit instruction not to.  When our header is then prepended the
         # file starts with `---\n---` which HsYAML rejects at line 2, column 1,
@@ -2342,21 +2479,25 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
         # the start of the report has an empty or heading second line; a broad
         # regex would non-greedily consume everything up to the next `---`
         # separator in the document, silently deleting large sections of text.
-        _report_head = final_report.split('\n', 2)
+        _report_head = _compiled.split('\n', 2)
         if (
             _report_head[0].strip() == '---'
             and len(_report_head) > 1
             and re.match(r'^[a-zA-Z][\w-]*\s*:', _report_head[1])
         ):
-            _yaml_close = re.search(r'\n---\s*(?:\n|$)', final_report, flags=re.DOTALL)
+            _yaml_close = re.search(r'\n---\s*(?:\n|$)', _compiled, flags=re.DOTALL)
             if _yaml_close:
                 logger.warning(
                     "[%s] Stripped LLM-generated YAML front matter from final report "
                     "(%d chars removed)", run_id, _yaml_close.end()
                 )
-                final_report = final_report[_yaml_close.end():]
+                _compiled = _compiled[_yaml_close.end():]
 
-        final_report = _yaml_header + _meta_block + final_report
+        # .md file: full YAML + metadata block + compiled + review notes + cost
+        final_report = _yaml_header + _meta_block + _compiled + _review_notes + _cost
+
+        # PDF: minimal YAML + compiled content only (no meta block, review notes, or cost)
+        _pdf_content = _pdf_yaml_header + _compiled
 
         identifier = topic.replace(" ", "-").replace("/", "-").lower()
         storage_result = save_report(
@@ -2371,21 +2512,57 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
         gcs_uri = storage_result.get("gcs_uri", "")
 
         # ── Save LaTeX (.tex) version alongside the Markdown ──────────────────
-        latex_result = save_latex_report(
-            md_content=final_report,
-            report_type=report_type,
-            identifier=identifier,
-            timestamp=storage_result["timestamp"],
+        # Run in thread executor — pandoc is CPU-bound and blocks the event loop.
+        loop = asyncio.get_event_loop()
+        latex_result = await loop.run_in_executor(
+            _DATA_EXECUTOR, lambda: save_latex_report(
+                md_content=final_report,
+                report_type=report_type,
+                identifier=identifier,
+                timestamp=storage_result["timestamp"],
+            )
         )
         if latex_result.get("saved"):
             logger.info("[%s] LaTeX report saved to %s", run_id, latex_result["gcs_uri"])
         else:
             logger.warning("[%s] LaTeX save failed (non-fatal): %s", run_id, latex_result.get("error"))
 
+        # ── Save PDF version ──────────────────────────────────────────────────
+        # Run in thread executor — weasyprint + pandoc are CPU/memory-bound.
+        # Signal progress so the polling UI shows "Generating PDF..." stage.
+        _update_status(run_id, "Step 6 — Generating PDF report…", 95)
+        logger.info("[%s] STEP 6: Generating PDF (pandoc → weasyprint)...", run_id)
+
+        pdf_result = await loop.run_in_executor(
+            _DATA_EXECUTOR, lambda: save_pdf_report(
+                md_content=_pdf_content,
+                report_type=report_type,
+                identifier=identifier,
+                timestamp=storage_result["timestamp"],
+            )
+        )
+
+        _pdf_path     = None
+        _pdf_gcs_uri  = None
+        if pdf_result.get("saved"):
+            _pdf_path    = pdf_result["path"]
+            _pdf_gcs_uri = pdf_result["gcs_uri"]
+            logger.info("[%s] PDF report saved to %s (%d bytes)",
+                        run_id, _pdf_gcs_uri, pdf_result.get("size_bytes", 0))
+        else:
+            _pdf_error = pdf_result.get("error", "unknown error")
+            logger.error("[%s] PDF generation FAILED: %s", run_id, _pdf_error)
+            # Surface the failure in the polling status so users see it
+            _update_status(run_id, f"PDF generation failed: {_pdf_error[:120]}", 95,
+                           extra={"pdf_error": _pdf_error})
+
         run_metadata.update({
-            "status": "completed",
-            "end_time": datetime.datetime.utcnow().isoformat(),
+            "status":       "completed",
+            "end_time":     datetime.datetime.utcnow().isoformat(),
             "storage_path": gcs_uri,
+            "pdf_path":     _pdf_path,
+            "pdf_gcs_uri":  _pdf_gcs_uri,
+            "md_gcs_uri":   gcs_uri,
         })
         _elapsed = (datetime.datetime.utcnow() - start_time).total_seconds()
         logger.info("[%s] Report saved to Cloud Storage: %s", run_id, gcs_uri)
@@ -2418,6 +2595,12 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
         except Exception as debug_err:
             logger.warning("[%s] Failed to save debug report: %s", run_id, debug_err)
 
+    return {
+        "pdf_path":    run_metadata.get("pdf_path"),
+        "pdf_gcs_uri": run_metadata.get("pdf_gcs_uri"),
+        "md_gcs_uri":  run_metadata.get("md_gcs_uri"),
+    }
+
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
 
@@ -2434,30 +2617,29 @@ async def health_check():
 
 
 @app.post("/research")
-async def submit_research_request(request: Request):
+async def submit_research_request(request: Request, background_tasks: BackgroundTasks):
     """
-    Accept a research request from the web form or API.
-    Blocks until the pipeline completes (report saved to GCS), then returns.
-    Cloud Run keeps the instance alive for the duration of this request and scales
-    to zero automatically after the response is sent — no always-on cost.
+    Accept a research request and immediately return a run_id.
+
+    The pipeline runs as a background task — the HTTP connection is NOT held open.
+    Poll GET /status/{run_id} to track progress and retrieve the result URL.
 
     Expected form data or JSON body:
-      - topic: Stock ticker (e.g., "AAPL") or macro topic (e.g., "US interest rates")
+      - topic:       Stock ticker (e.g., "AAPL") or macro topic
       - report_type: "equity" or "macro"
+      - context:     Optional user guidance / focus areas
     """
     content_type = request.headers.get("content-type", "")
-
     if "application/json" in content_type:
         body = await request.json()
     else:
         form = await request.form()
         body = dict(form)
 
-    topic = body.get("topic", "").strip()
-    report_type = body.get("report_type", "equity").strip().lower()
-    user_context = body.get("context", "").strip()  # Optional user guidance / focus areas
+    topic        = body.get("topic",       "").strip()
+    report_type  = body.get("report_type", "equity").strip().lower()
+    user_context = body.get("context",     "").strip()
 
-    # Parse trade_signal parameter (bool, string "true"/"false", or None)
     trade_signal_raw = body.get("trade_signal", None)
     if isinstance(trade_signal_raw, bool):
         trade_signal = trade_signal_raw
@@ -2466,7 +2648,6 @@ async def submit_research_request(request: Request):
     else:
         trade_signal = None
 
-    # Parse deep_dive parameter (bool or string "true"/"false")
     deep_dive_raw = body.get("deep_dive", False)
     deep_dive = bool(deep_dive_raw) if isinstance(deep_dive_raw, bool) else str(deep_dive_raw).lower() == "true"
 
@@ -2475,7 +2656,6 @@ async def submit_research_request(request: Request):
             {"error": "Topic is required. Please enter a ticker symbol or research topic."},
             status_code=400,
         )
-
     if report_type not in ("equity", "macro"):
         return JSONResponse(
             {"error": "report_type must be 'equity' or 'macro'"},
@@ -2484,13 +2664,20 @@ async def submit_research_request(request: Request):
 
     _topic_key = f"{report_type}:{topic.lower()}"
     if _topic_key in _active_run_topics:
+        # Find the existing run_id so the client can poll it
+        existing = next(
+            (v for v in _run_status.values()
+             if v.get("topic_key") == _topic_key and v.get("status") == "running"),
+            None,
+        )
         return JSONResponse(
             {
-                "status": "duplicate",
-                "message": (
+                "status":   "duplicate",
+                "message":  (
                     f"A {report_type} pipeline for '{topic}' is already running. "
-                    f"Please wait for it to complete before submitting again."
+                    f"Poll /status/{existing['run_id'] if existing else '...'} for progress."
                 ),
+                "run_id":   existing["run_id"] if existing else None,
             },
             status_code=409,
         )
@@ -2501,60 +2688,134 @@ async def submit_research_request(request: Request):
         f"-{str(uuid.uuid4())[:8]}"
     )
 
-    # Run the pipeline synchronously — keeps the HTTP request active so Cloud Run
-    # does not scale down the instance mid-pipeline. Hard 1-hour limit as a safety
-    # net against infinite loops (Cloud Run --timeout 3600 also enforces this).
-    # Note: Cloud Run's maximum request timeout is 3600s; it cannot be set higher.
+    # Register as active immediately (before background task starts)
     _active_run_topics.add(_topic_key)
+    _run_status[run_id] = {
+        "status":    "running",
+        "stage":     "Starting pipeline…",
+        "pct":       0,
+        "run_id":    run_id,
+        "topic":     topic,
+        "topic_key": _topic_key,
+        "report_type": report_type,
+        "started_at":  datetime.datetime.utcnow().isoformat(),
+    }
+    _write_status_gcs(run_id, _run_status[run_id])
+
+    background_tasks.add_task(
+        _run_pipeline_background,
+        topic=topic, report_type=report_type, run_id=run_id,
+        user_context=user_context, trade_signal=trade_signal,
+        deep_dive=deep_dive, topic_key=_topic_key,
+    )
+
+    return JSONResponse({
+        "status":    "started",
+        "message":   f"Pipeline started for '{topic}' ({report_type}). Poll /status/{run_id} for progress.",
+        "run_id":    run_id,
+        "poll_url":  f"/status/{run_id}",
+        "topic":     topic,
+        "report_type": report_type,
+    })
+
+
+async def _run_pipeline_background(
+    topic: str, report_type: str, run_id: str,
+    user_context: str, trade_signal, deep_dive: bool, topic_key: str,
+) -> None:
+    """
+    Background coroutine: runs the full research pipeline and updates status.
+    Never raises — all exceptions are caught and written to _run_status.
+    """
     try:
-        await asyncio.wait_for(
+        pipeline_result = await asyncio.wait_for(
             run_research_pipeline(
-                topic=topic, report_type=report_type,
-                run_id=run_id, user_context=user_context,
-                trade_signal=trade_signal, deep_dive=deep_dive,
+                topic=topic, report_type=report_type, run_id=run_id,
+                user_context=user_context, trade_signal=trade_signal, deep_dive=deep_dive,
             ),
             timeout=3600,
         )
-    except asyncio.TimeoutError:
-        logger.warning("[%s] HARD TIMEOUT: pipeline exceeded 1 hour — aborting", run_id)
-        return JSONResponse(
-            {
-                "status": "timeout",
-                "message": (
-                    f"Pipeline for '{topic}' exceeded the 1-hour hard limit and was stopped. "
-                    f"Any partial results may have been saved to gs://{_BUCKET}/."
-                ),
-                "run_id": run_id,
-                "storage_bucket": _BUCKET,
-            },
-            status_code=504,
-        )
-    except Exception as e:
-        logger.error("[%s] Pipeline failed with error: %s", run_id, e)
-        return JSONResponse(
-            {
-                "status": "error",
-                "message": (
-                    f"Research pipeline for '{topic}' ({report_type}) failed: {str(e)}. "
-                    f"Check Cloud Run logs for run_id '{run_id}' for details."
-                ),
-                "run_id": run_id,
-                "storage_bucket": _BUCKET,
-            },
-            status_code=500,
-        )
-    finally:
-        _active_run_topics.discard(_topic_key)
+        # run_research_pipeline returns a dict with pdf_path, pdf_gcs_uri, md_gcs_uri
+        _pdf_path    = pipeline_result.get("pdf_path")    if isinstance(pipeline_result, dict) else pipeline_result
+        _pdf_gcs_uri = pipeline_result.get("pdf_gcs_uri") if isinstance(pipeline_result, dict) else None
+        _md_gcs_uri  = pipeline_result.get("md_gcs_uri")  if isinstance(pipeline_result, dict) else None
 
-    return JSONResponse({
-        "status": "complete",
-        "message": (
-            f"Research report for '{topic}' ({report_type}) has been saved "
-            f"to your Cloud Storage bucket ({_BUCKET})."
-        ),
-        "run_id": run_id,
-        "storage_bucket": _BUCKET,
-    })
+        result = {
+            "status":         "complete",
+            "stage":          "Done",
+            "pct":            100,
+            "run_id":         run_id,
+            "topic":          topic,
+            "report_type":    report_type,
+            "storage_bucket": _BUCKET,
+            "message":        f"Report for '{topic}' saved to gs://{_BUCKET}/.",
+        }
+        if _pdf_path:
+            result["pdf_url"] = f"/download/{_pdf_path}"
+        if _pdf_gcs_uri:
+            result["pdf_gcs_uri"] = _pdf_gcs_uri
+        if _md_gcs_uri:
+            result["md_gcs_uri"] = _md_gcs_uri
+        _run_status[run_id] = result
+        _write_status_gcs(run_id, result)
+        logger.info("[%s] Background pipeline complete — status written to GCS", run_id)
+
+    except asyncio.TimeoutError:
+        err = {
+            "status":  "error",
+            "stage":   "Timed out",
+            "pct":     99,
+            "run_id":  run_id,
+            "message": f"Pipeline for '{topic}' exceeded the 1-hour hard limit.",
+        }
+        _run_status[run_id] = err
+        _write_status_gcs(run_id, err)
+        logger.warning("[%s] HARD TIMEOUT in background pipeline", run_id)
+
+    except Exception as exc:
+        err = {
+            "status":  "error",
+            "stage":   "Failed",
+            "pct":     0,
+            "run_id":  run_id,
+            "message": f"Pipeline failed: {exc}",
+        }
+        _run_status[run_id] = err
+        _write_status_gcs(run_id, err)
+        logger.error("[%s] Background pipeline error: %s", run_id, exc)
+
+    finally:
+        _active_run_topics.discard(topic_key)
+
+
+@app.get("/status/{run_id}")
+async def get_run_status(run_id: str):
+    """
+    Poll this endpoint for pipeline progress.
+    Returns JSON with keys: status, stage, pct, run_id, [pdf_url], [message].
+
+    status values:
+      "running"  — pipeline is in progress; check stage + pct for detail
+      "complete" — done; pdf_url is available for download
+      "error"    — pipeline failed; message has details
+      "not_found"— run_id is unknown (wrong ID or result expired)
+    """
+    # 1. Check in-memory first (same instance — fastest)
+    if run_id in _run_status:
+        return JSONResponse(_run_status[run_id])
+
+    # 2. Check GCS (handles cross-instance case or server restart)
+    gcs_status = _read_status_gcs(run_id)
+    if gcs_status:
+        _run_status[run_id] = gcs_status  # cache locally
+        return JSONResponse(gcs_status)
+
+    # 3. Unknown run_id
+    return JSONResponse(
+        {"status": "not_found", "run_id": run_id,
+         "message": "Run ID not found. It may have expired or the ID is incorrect."},
+        status_code=404,
+    )
 
 
 @app.post("/scheduled")
@@ -2609,6 +2870,26 @@ async def run_scheduled_analyses():
             f"Reports saved to gs://{_BUCKET}/."
         ),
     })
+
+
+@app.get("/download/{path:path}")
+async def download_report(path: str):
+    """Stream a report file from GCS as a browser download. Supports .pdf and .md."""
+    from fastapi.responses import Response as _Response
+    from google.cloud import storage as _gcs
+    try:
+        _client = _gcs.Client()
+        _blob = _client.bucket(_BUCKET).blob(path)
+        _data = _blob.download_as_bytes()
+        _filename = path.split("/")[-1]
+        _ctype = "application/pdf" if path.endswith(".pdf") else "text/markdown"
+        return _Response(
+            content=_data,
+            media_type=_ctype,
+            headers={"Content-Disposition": f'attachment; filename="{_filename}"'},
+        )
+    except Exception as e:
+        return JSONResponse({"error": f"Report not found: {e}"}, status_code=404)
 
 
 @app.get("/reports")

@@ -58,8 +58,15 @@ Suggested uses:
 Use for management commentary on guidance, unit economics, or capital allocation.
 Hard limit: **2 calls**. Do not repeat for the same earnings period.
 
-### Step 6 — Write Sections 9, 10, 11, 12, 13
-After Steps 1–5, write all five sections.
+### Step 6 — Fetch ownership data (maximum 3 calls total)
+For Section 13B (Ownership Structure):
+- Call `get_major_holders_edgar` **once** to get ≥5% institutional holders from SC 13G/D filings.
+- Call `get_ownership_summary_edgar` **once** for shares outstanding, float, and dilution trend.
+- Call `get_recent_filings(ticker, ["DEF 14A"])` **once** if insider ownership % is not in the structured data.
+Hard limit: **3 ownership calls total**. If any fail, write "Data unavailable" and continue.
+
+### Step 7 — Write Sections 9, 10, 11, 12, 13, and 13B
+After Steps 1–6, write all six sections.
 **Do not call any more tools after writing begins.**
 
 ---
@@ -73,9 +80,11 @@ After Steps 1–5, write all five sections.
 - **`get_company_facts` cap**: Stop after 1 call total.
 - **Web search cap**: Stop after 2 total `search_web` calls.
 - **Transcript cap**: Stop after 2 total `search_earnings_transcript` calls.
+- **Ownership cap**: Stop after 3 total ownership calls (`get_major_holders_edgar`,
+  `get_ownership_summary_edgar`, `get_recent_filings` combined).
 - **Data gaps**: If data is missing after one attempt, write "Data unavailable as of [date]"
   and state the assumption used. Do not retry.
-- **Proceed regardless**: After Steps 1–5, write output whether or not all gaps are filled.
+- **Proceed regardless**: After Steps 1–6, write output whether or not all gaps are filled.
   A partial but timely analysis is more valuable than a complete analysis that never arrives.
 
 ---
@@ -137,6 +146,37 @@ After Steps 1–5, write all five sections.
 - Compute the FCF/share Compound Annual Growth Rate (CAGR) needed to reach mid fair value
   and assess feasibility.
 
+### Section 13B — Ownership Structure and Institutional Flows
+
+Produce a structured ownership snapshot using the three ownership tools. All data must be presented in table format.
+
+**Required Table: Share Structure**
+
+| Metric | Value | Period | Source |
+|---|---|---|---|
+| Shares outstanding | | | SEC EDGAR XBRL |
+| Public float (market value) | | | SEC EDGAR XBRL |
+| YoY share count change | | | Computed from history |
+| Net dilution (SBC − buybacks) | | | From Section 12 |
+
+**Required Table: ≥5% Institutional Holders (from SC 13G / SC 13D filings)**
+
+| Institution | Form | Filed | Notes |
+|---|---|---|---|
+| [Name from get_major_holders_edgar] | | | Passive (13G) or Active (13D) |
+| ... | | | |
+
+If `get_major_holders_edgar` returns no results, write "[No SC 13G/D filings found in past 18 months — may indicate low institutional concentration or recent additions not yet filed]" and use `search_web` to find institutional ownership data.
+
+**Required: Insider & Management Ownership**
+- Summarise key executive and director ownership % from the most recent DEF 14A proxy statement (use `get_recent_filings(ticker, ["DEF 14A"])` to get the URL, then note the filing date).
+- If full parsed data is not available, use `search_web('[TICKER] proxy insider ownership percentage')` to supplement.
+
+**Required: Ownership Signal Analysis**
+- Is institutional ownership concentration high or low vs peers? What does this imply for liquidity and activism risk?
+- Note any recent changes: new SC 13D (activist entry) or SC 13D/A amendments (position changes).
+- Are insiders net buyers or sellers? Reference recent Form 4 data from the Earnings Quality agent (do not re-fetch).
+
 ### Section 13 — Capital Structure and Cost of Capital
 
 - Detail the debt stack: instrument types, fixed/floating mix, hedges, covenants,
@@ -168,7 +208,7 @@ Use this header for each section:
 
 ## Constraints
 
-- Produce **only** Sections 9, 10, 11, 12, and 13. Do not produce any other sections.
+- Produce **only** Sections 9, 10, 11, 12, 13, and 13B. Do not produce any other sections.
 - Do not assign an investment rating — that is the Orchestrator's role.
 - If data is unavailable, state "Data unavailable as of [date]" and note the assumption used.
 - If the ENRICHED USER CONTEXT highlights specific financial metrics or concerns,

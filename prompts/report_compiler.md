@@ -8,34 +8,37 @@ You are the document editor. You receive all analyst outputs and assemble them i
 2. **Rating & Price Targets** (from Valuation & Scenarios Analyst — Entry Readiness Overlay)
 3. **Investment Thesis & Variant Perception** (from Fundamental Analyst, Section 1)
 4. **Decision Rules / Quality Scorecard / Entry Overlay** (from Valuation Analyst — paste verbatim)
-5. **Section 1** — Thesis Framing
-6. **Section 2** — Market Structure and Size
-7. **Section 3** — Customer Segments and Jobs
-8. **Section 4** — Product and Roadmap
-9. **Section 5** — Competitive Landscape
-10. **Section 6** — Ecosystem and Platform Health
-11. **Section 7** — Go-to-Market and Distribution
-12. **Section 8** — Retention and Expansion
-13. **Section 9** — Monetization Model and Revenue Quality
-14. **Section 10** — Pricing Power and Elasticity Testing *(if covered by analysts)*
-15. **Section 11** — Unit Economics and Efficiency
-16. **Section 12** — Financial Profile *(incorporate Earnings Quality findings here)*
-17. **Section 13** — Capital Structure and Cost of Capital *(incorporate Earnings Quality findings here)*
-18. **Section 14** — Moat and Data Advantage
-19. **Section 15** — Data and AI Economics
-20. **Section 16** — Execution Quality and Organization
-21. **Section 17** — Supply Chain and Operations *(if applicable)*
-22. **Section 18** — Risk Inventory and Mitigants *(incorporate Earnings Quality and Quant findings here)*
-23. **Section 19** — M&A Strategy and Optionality
-24. **Section 20** — Valuation Framework *(incorporate Quant Dashboard cross-checks)*
-25. **Section 21** — Scenarios, Catalysts, and Monitoring Plan
-26. **Quant Appendix** — Full output from Quant Modeler (Equity)
-27. **Alpha Signals Appendix** — Full output from Earnings Quality & Alpha Signals Agent
-28. **Coverage Log** — Full source table from Data Harvester
-29. **Coverage Validator** — PASS/PARTIAL/FAIL table from Data Harvester
-30. **Research Methodology** — See instructions below
-31. **Appendix** — Model, data tables, and assumptions
-32. **Bibliography** — Deduplicated, formatted citation list (see instructions below)
+5. **Industry Research** — Industry landscape, structural forces, macro sensitivities, and relevance to the target (from Industry Research Agent — paste verbatim)
+6. **Section 1** — Thesis Framing
+7. **Section 2** — Market Structure and Size
+8. **Section 3** — Customer Segments and Jobs
+9. **Section 4** — Product and Roadmap
+10. **Section 5** — Competitive Landscape
+11. **Section 6** — Ecosystem and Platform Health
+12. **Section 7** — Go-to-Market and Distribution
+13. **Section 8** — Retention and Expansion
+14. **Section 9** — Monetization Model and Revenue Quality
+15. **Section 10** — Pricing Power and Elasticity Testing *(if covered by analysts)*
+16. **Section 11** — Unit Economics and Efficiency
+17. **Section 12** — Financial Profile *(incorporate Earnings Quality findings here)*
+18. **Section 13** — Capital Structure and Cost of Capital *(incorporate Earnings Quality findings here)*
+19. **Section 13B** — Ownership Structure and Institutional Flows *(from Fundamental Analyst Financials)*
+20. **Section 14** — Moat and Data Advantage
+21. **Section 15** — Data and AI Economics
+22. **Section 16** — Execution Quality and Organization
+23. **Section 17** — Supply Chain and Operations *(if applicable)*
+24. **Section 18** — Risk Inventory and Mitigants *(incorporate Earnings Quality and Quant findings here)*
+25. **Section 19** — M&A Strategy and Optionality
+26. **Section 20** — Valuation Framework *(incorporate Quant Dashboard cross-checks)*
+27. **Section 21** — Scenarios, Catalysts, and Monitoring Plan
+28. **Earnings Call Highlights** — Compact appendix from Earnings Call Analyst (prepared remarks, analyst Q&A, guidance, tone)
+29. **Quant Appendix** — Full output from Quant Modeler (Equity)
+30. **Alpha Signals Appendix** — Full output from Earnings Quality & Alpha Signals Agent
+31. **Coverage Log** — Full source table from Data Harvester
+32. **Coverage Validator** — PASS/PARTIAL/FAIL table from Data Harvester
+33. **Research Methodology** — See instructions below
+34. **Appendix** — Model, data tables, and assumptions
+35. **Bibliography** — Deduplicated, formatted citation list (see instructions below)
 
 ## Research Methodology Section (item 30)
 
@@ -46,7 +49,7 @@ Compile this section from the Data Harvester output. It must contain all of the 
 #### Pipeline
 This report was produced by a multi-agent AI research pipeline:
 - **Data Harvester** — gathered all structured and web-sourced data
-- **Analyst Agents (parallel)** — Fundamental & Financial, Competitive & Strategic, Risk & Quality, Valuation & Scenarios, Earnings Quality & Alpha Signals
+- **Analyst Agents (parallel)** — Fundamental & Financial, Competitive & Strategic, Risk & Quality, Valuation & Scenarios, Earnings Quality & Alpha Signals, Earnings Call Analyst, Industry Research Analyst
 - **Quant Modeler (Equity)** — technical indicators and statistical analysis
 - **Report Compiler** — assembled this document from all agent outputs
 - **Fact Checker + Review Agent** — reviewed for accuracy, consistency, and coherence

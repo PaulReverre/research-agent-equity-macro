@@ -87,7 +87,7 @@ def _get_cik(ticker: str) -> str:
     raise ValueError(f"Ticker '{ticker}' not found in SEC EDGAR company list.")
 
 
-def get_recent_filings(ticker: str, form_types: Optional[list] = None) -> dict:
+def get_recent_filings(ticker: str, form_types: Optional[list[str]] = None) -> dict:
     """
     Fetch a list of recent SEC filings for a company.
 

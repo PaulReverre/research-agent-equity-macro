@@ -1,8 +1,8 @@
 """
-quant_tools.py — Technical indicators and statistical models.
+quant_tools.py — Technical indicators, statistical models, and chart renderers.
 
 Shared by both Quant Modeler agents (equity and macro).
-Uses: pandas, numpy, scipy, statsmodels, ta (technical analysis)
+Uses: standard library only — no external dependencies.
 
 No API keys required — all calculations are performed on data
 already fetched by stock_data.py or macro_data.py.
@@ -627,3 +627,295 @@ def compute_z_score(current_value: float, historical_values: list[float]) -> dic
             f"{pct_label}."
         ),
     }
+
+
+# ── Chart Renderers (no API calls — pure computation) ─────────────────────────
+
+def render_drawdown_chart(
+    prices: list[float],
+    dates: list[str] = None,
+    width: int = 55,
+    top_n: int = 3,
+    threshold_pct: float = 3.0,
+) -> str:
+    """
+    Render a stacked price + drawdown chart showing peak-to-trough episodes.
+
+    Two sparkline rows:
+      Price    — normalized price path (low bar = lowest price, high bar = highest)
+      Drawdown — drawdown depth at each point (low bar = no drawdown, high bar = deep drawdown)
+
+    Followed by a table of the top N deepest drawdown episodes with peak price,
+    trough price, depth %, and recovery time.
+
+    Args:
+        prices:         Closing price series (chronological, oldest first).
+        dates:          Corresponding ISO date strings (optional — uses index if None).
+        width:          Sparkline character width.
+        top_n:          Number of deepest episodes to annotate.
+        threshold_pct:  Minimum drawdown (%) to qualify as an episode (default 3%).
+
+    Returns:
+        Multi-line string enclosed in a ``` code block.
+    """
+    BLOCKS = "▁▂▃▄▅▆▇█"
+
+    if not prices or len(prices) < 4:
+        return "[Drawdown chart: need at least 4 price observations]"
+
+    n = len(prices)
+
+    # ── Compute running peak and drawdown series ───────────────────────────────
+    running_peak = prices[0]
+    running_peak_idx = 0
+    dd_series = []      # drawdown % at index i  (0 or negative)
+    peak_val_series = []  # running peak value at index i
+    peak_idx_series = []  # running peak index at index i
+
+    for i, p in enumerate(prices):
+        if p >= running_peak:
+            running_peak = p
+            running_peak_idx = i
+        dd = (p - running_peak) / running_peak * 100 if running_peak > 0 else 0.0
+        dd_series.append(dd)
+        peak_val_series.append(running_peak)
+        peak_idx_series.append(running_peak_idx)
+
+    # ── Identify drawdown episodes ─────────────────────────────────────────────
+    threshold = -abs(threshold_pct)
+    episodes = []
+    i = 0
+    while i < n:
+        if dd_series[i] < threshold:
+            ep_peak_idx = peak_idx_series[i]
+            ep_peak_val = peak_val_series[i]
+            ep_trough_val = prices[i]
+            ep_trough_idx = i
+            j = i + 1
+            while j < n and dd_series[j] < threshold:
+                if prices[j] < ep_trough_val:
+                    ep_trough_val = prices[j]
+                    ep_trough_idx = j
+                j += 1
+            depth = (ep_trough_val - ep_peak_val) / ep_peak_val * 100
+            recovery_periods = (j - ep_trough_idx) if j < n else (n - 1 - ep_trough_idx)
+            episodes.append({
+                "peak_idx":   ep_peak_idx,
+                "peak_val":   ep_peak_val,
+                "trough_idx": ep_trough_idx,
+                "trough_val": ep_trough_val,
+                "depth":      depth,
+                "recovery_periods": recovery_periods,
+                "ongoing":    j >= n,
+            })
+            i = j
+        else:
+            i += 1
+
+    # ── Down-sample to width ───────────────────────────────────────────────────
+    step = max(1, n // width)
+    p_sampled  = prices[::step][:width]
+    dd_sampled = [abs(v) for v in dd_series[::step][:width]]  # flip sign for bar height
+
+    # Price sparkline
+    plo, phi = min(p_sampled), max(p_sampled)
+    if phi == plo:
+        price_chars = "▄" * len(p_sampled)
+    else:
+        price_chars = "".join(
+            BLOCKS[min(int((v - plo) / (phi - plo) * 7), 7)]
+            for v in p_sampled
+        )
+
+    # Drawdown sparkline (high bar = deep drawdown)
+    dd_max = max(dd_sampled) if dd_sampled else 0.0
+    if dd_max == 0:
+        dd_chars = "▁" * len(dd_sampled)
+    else:
+        dd_chars = "".join(
+            BLOCKS[min(int(v / dd_max * 7), 7)]
+            for v in dd_sampled
+        )
+
+    # ── Date range label ───────────────────────────────────────────────────────
+    def fmt(idx):
+        if dates and 0 <= idx < len(dates):
+            return dates[idx]
+        return f"t={idx}"
+
+    date_range = f"  ({fmt(0)} → {fmt(n - 1)})" if dates else ""
+
+    # ── Compose output ─────────────────────────────────────────────────────────
+    lines = [
+        "```",
+        f"Price & Drawdowns{date_range}",
+        "",
+        f"Price    {price_chars}  ${round(plo, 0):.0f}–${round(phi, 0):.0f}",
+        f"Drawdown {dd_chars}  0%–{round(dd_max, 1)}%",
+        "",
+    ]
+
+    # Top N episodes by depth
+    top = sorted(episodes, key=lambda e: e["depth"])[:top_n]
+    if top:
+        lines.append("Deepest Drawdown Episodes:")
+        for rank, ep in enumerate(top, 1):
+            rec = (
+                f"Still open ({ep['recovery_periods']} periods since trough)"
+                if ep["ongoing"]
+                else f"Recovered in {ep['recovery_periods']} periods"
+            )
+            lines.append(
+                f"  #{rank}  Peak ${round(ep['peak_val'], 2)} ({fmt(ep['peak_idx'])}) → "
+                f"Trough ${round(ep['trough_val'], 2)} ({fmt(ep['trough_idx'])}) → "
+                f"{round(ep['depth'], 1)}%  |  {rec}"
+            )
+    else:
+        lines.append(f"No drawdown episodes exceeding {threshold_pct}% found.")
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def render_sparkline(
+    values: list[float],
+    width: int = 60,
+    label: str = "",
+) -> str:
+    """
+    Render a Unicode block-character sparkline from a series of values.
+
+    Returns a single line of Unicode chars (▁▂▃▄▅▆▇█) scaled to the data range,
+    suitable for embedding in a Markdown code block.  Works in both the web viewer
+    and pandoc/XeLaTeX PDF (Liberation Mono supports U+2581–U+2588).
+
+    Args:
+        values: Ordered series (e.g., closing prices, rolling volatility).
+        width:  Maximum number of characters.  If len(values) > width the series
+                is down-sampled by taking every N-th observation.
+        label:  Optional prefix shown before the sparkline.
+
+    Returns:
+        A formatted string with the sparkline and its min/max annotation,
+        ready to be pasted verbatim inside a ``` code block.
+    """
+    BLOCKS = "▁▂▃▄▅▆▇█"
+
+    if not values or len(values) < 2:
+        return "[Sparkline: insufficient data]"
+
+    step = max(1, len(values) // width)
+    sampled = values[::step][:width]
+
+    lo, hi = min(sampled), max(sampled)
+    if hi == lo:
+        chars = "▄" * len(sampled)
+    else:
+        chars = "".join(
+            BLOCKS[min(int((v - lo) / (hi - lo) * 7), 7)]
+            for v in sampled
+        )
+
+    prefix = f"{label}  " if label else ""
+    return (
+        f"```\n"
+        f"{prefix}{chars}\n"
+        f"     low: {round(lo, 2)}   high: {round(hi, 2)}   n={len(values)}\n"
+        f"```"
+    )
+
+
+def render_bar_chart(
+    labels: list[str],
+    values: list[float],
+    title: str = "",
+    width: int = 22,
+    unit: str = "%",
+) -> str:
+    """
+    Render a compact horizontal bar chart (supports positive and negative values).
+
+    Each bar is proportional to the maximum absolute value in the series.
+    Positive bars use '█', negative bars use '░' to distinguish direction.
+
+    Args:
+        labels: Row labels (e.g., quarter names like "Q1'26").
+        values: Numeric values for each row.
+        title:  Optional chart title.
+        width:  Maximum bar length in characters.
+        unit:   Unit string appended after each value (default "%").
+
+    Returns:
+        A multi-line string enclosed in a ``` code block, ready to embed.
+    """
+    if not labels or not values or len(labels) != len(values):
+        return "[Bar chart: mismatched or empty input]"
+
+    max_abs = max(abs(v) for v in values) or 1.0
+    max_label_len = max(len(l) for l in labels)
+
+    lines = ["```"]
+    if title:
+        lines.append(title)
+        lines.append("─" * (max_label_len + width + 14))
+
+    for label, val in zip(labels, values):
+        bar_len = max(1, int(abs(val) / max_abs * width)) if val != 0 else 0
+        bar = ("█" if val >= 0 else "░") * bar_len
+        sign = "+" if val > 0 else ""
+        lines.append(f"{label:>{max_label_len}} │ {bar:<{width}} {sign}{round(val, 1)}{unit}")
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def render_histogram(
+    values: list[float],
+    bins: int = 12,
+    width: int = 30,
+    title: str = "Return Distribution",
+    unit: str = "%",
+    scale: float = 100.0,
+) -> str:
+    """
+    Render an ASCII histogram of a return distribution.
+
+    Args:
+        values:  List of returns (as decimals, e.g., [-0.02, 0.01, ...]).
+        bins:    Number of histogram bins.
+        width:   Maximum bar width in characters.
+        title:   Chart title.
+        unit:    Unit label shown on the x-axis bins.
+        scale:   Multiplier to convert raw values to display units (100 → percentages).
+
+    Returns:
+        A multi-line string enclosed in a ``` code block.
+    """
+    if len(values) < 10:
+        return "[Histogram: fewer than 10 observations]"
+
+    scaled = [v * scale for v in values]
+    lo, hi = min(scaled), max(scaled)
+    bin_width = (hi - lo) / bins if hi != lo else 1.0
+
+    counts = [0] * bins
+    for v in scaled:
+        idx = min(int((v - lo) / bin_width), bins - 1)
+        counts[idx] += 1
+
+    max_count = max(counts) or 1
+    mean_v = sum(scaled) / len(scaled)
+
+    lines = ["```", title, ""]
+    for i, count in enumerate(counts):
+        bin_lo = lo + i * bin_width
+        bin_hi = bin_lo + bin_width
+        bar_len = max(1, int(count / max_count * width)) if count else 0
+        bar = "█" * bar_len
+        mean_marker = " ← mean" if bin_lo <= mean_v < bin_hi else ""
+        lines.append(
+            f"{bin_lo:>+6.1f}{unit} to {bin_hi:>+6.1f}{unit} │ {bar:<{width}} ({count}){mean_marker}"
+        )
+    lines.append(f"\n  n={len(values)}, mean={round(mean_v, 2)}{unit}")
+    lines.append("```")
+    return "\n".join(lines)

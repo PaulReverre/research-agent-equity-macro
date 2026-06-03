@@ -226,6 +226,53 @@
       font-family: monospace;
     }
 
+    .download-btn {
+      display: inline-block;
+      margin-top: 14px;
+      padding: 9px 20px;
+      background: #166534;
+      color: #86efac;
+      border: 1px solid #22c55e;
+      border-radius: 7px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .download-btn:hover { background: #14532d; }
+
+    /* ── Progress bar ── */
+    .progress-wrap {
+      margin-top: 14px;
+      display: none;
+    }
+    .progress-wrap.visible { display: block; }
+    .progress-bar-bg {
+      background: #1a2234;
+      border-radius: 6px;
+      height: 6px;
+      overflow: hidden;
+    }
+    .progress-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #3b82f6, #6366f1);
+      border-radius: 6px;
+      transition: width 0.6s ease;
+      width: 0%;
+    }
+    .progress-stage {
+      margin-top: 7px;
+      font-size: 0.78rem;
+      color: #64748b;
+    }
+    .status.running {
+      background: #0d1929;
+      border: 1px solid #1e3a5f;
+      color: #93c5fd;
+      display: block;
+    }
+
     .divider {
       border: none;
       border-top: 1px solid #2d3748;
@@ -348,6 +395,12 @@
         <button type="submit" class="submit-btn" id="submitBtn">Run Research</button>
       </form>
 
+      <div id="progressWrap" class="progress-wrap">
+        <div class="progress-bar-bg">
+          <div class="progress-bar-fill" id="progressFill"></div>
+        </div>
+        <div class="progress-stage" id="progressStage"></div>
+      </div>
       <div id="statusMsg" class="status"></div>
     </div>
 
@@ -401,15 +454,90 @@
       });
     });
 
-    // Form submission
+    // ── State ──────────────────────────────────────────────────────────────────
+    let _pollInterval = null;
+    let _pollRunId    = null;
+
+    function stopPolling() {
+      if (_pollInterval) { clearInterval(_pollInterval); _pollInterval = null; }
+    }
+
+    // ── Progress helpers ───────────────────────────────────────────────────────
+    function showProgress(pct, stage) {
+      const wrap = document.getElementById('progressWrap');
+      wrap.classList.add('visible');
+      document.getElementById('progressFill').style.width = Math.min(pct, 99) + '%';
+      document.getElementById('progressStage').textContent = stage || '';
+    }
+    function hideProgress() {
+      const wrap = document.getElementById('progressWrap');
+      wrap.classList.remove('visible');
+      document.getElementById('progressFill').style.width = '0%';
+    }
+
+    // ── Poll /status/{run_id} ──────────────────────────────────────────────────
+    async function pollStatus(runId, statusEl, btn, form) {
+      let res;
+      try { res = await fetch(`/status/${runId}`); }
+      catch (e) { return; }  // network blip — retry next tick
+
+      if (!res.ok && res.status === 404) { stopPolling(); return; }
+
+      let data;
+      try { data = await res.json(); } catch (e) { return; }
+
+      const status = data.status;
+
+      if (status === 'running') {
+        showProgress(data.pct || 0, data.stage || 'Running…');
+        statusEl.className = 'status running';
+        statusEl.innerHTML =
+          `<span class="spinner"></span><strong>Pipeline running</strong> — ` +
+          `you can close this tab; results are saved automatically to GCS.<br>` +
+          `<div class="run-id">Run ID: ${runId}</div>`;
+
+      } else if (status === 'complete') {
+        stopPolling();
+        showProgress(100, 'Done');
+        const downloadBtn = data.pdf_url
+          ? `<a class="download-btn" href="${data.pdf_url}" download>⬇ Download PDF Report</a>`
+          : '';
+        statusEl.className = 'status success';
+        statusEl.innerHTML =
+          `<strong>Report complete.</strong><br>${data.message || ''}` +
+          `${downloadBtn}` +
+          `<div class="run-id">Run ID: ${runId}</div>` +
+          `<div class="run-id">Bucket: gs://${data.storage_bucket || ''}/</div>`;
+        btn.disabled = false;
+        btn.textContent = 'Run Research';
+        form.reset();
+        document.getElementById('context').value = '';
+        document.getElementById('type-equity').checked = true;
+        topicLabel.textContent = 'Ticker Symbol';
+        topicInput.placeholder = 'e.g. AAPL';
+
+      } else if (status === 'error') {
+        stopPolling();
+        hideProgress();
+        statusEl.className = 'status error';
+        statusEl.innerHTML =
+          `<strong>Pipeline error.</strong> ${data.message || 'Unknown error.'}<br>` +
+          `<div class="run-id">Run ID: ${runId}</div>`;
+        btn.disabled = false;
+        btn.textContent = 'Run Research';
+      }
+    }
+
+    // ── Form submission ────────────────────────────────────────────────────────
     document.getElementById('researchForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      stopPolling();
 
-      const topic = topicInput.value.trim();
+      const topic      = topicInput.value.trim();
       const reportType = document.querySelector('input[name="report_type"]:checked').value;
-      const context = document.getElementById('context').value.trim();
-      const btn = document.getElementById('submitBtn');
-      const statusEl = document.getElementById('statusMsg');
+      const context    = document.getElementById('context').value.trim();
+      const btn        = document.getElementById('submitBtn');
+      const statusEl   = document.getElementById('statusMsg');
 
       if (!topic) {
         statusEl.className = 'status error';
@@ -417,55 +545,81 @@
         return;
       }
 
-      // Disable button and show loading
       btn.disabled = true;
-      btn.innerHTML = '<span class="spinner"></span>Running research...';
+      btn.innerHTML = '<span class="spinner"></span>Starting…';
       statusEl.className = 'status';
       statusEl.textContent = '';
+      hideProgress();
 
+      let data;
       try {
         const formData = new FormData();
         formData.append('topic', topic);
         formData.append('report_type', reportType);
         if (context) formData.append('context', context);
 
-        const response = await fetch('/research', {
-          method: 'POST',
-          body: formData,
-        });
+        const response = await fetch('/research', { method: 'POST', body: formData });
+        data = await response.json();
 
-        const data = await response.json();
-
-        if (response.ok) {
-          statusEl.className = 'status success';
-          statusEl.innerHTML = `
-            <strong>Request accepted.</strong><br>
-            ${data.message}
-            <div class="run-id">Run ID: ${data.run_id}</div>
-            <div class="run-id">Bucket: gs://${data.storage_bucket}/</div>
-          `;
-          e.target.reset();
-          document.getElementById('context').value = '';
-          document.getElementById('type-equity').checked = true;
-          topicLabel.textContent = 'Ticker Symbol';
-          topicInput.placeholder = 'e.g. AAPL';
-        } else if (response.status === 409) {
+        if (response.status === 409) {
+          // Already running — start polling the existing run_id
           statusEl.className = 'status error';
-          statusEl.textContent = data.message || 'A pipeline for this topic is already running. Please wait for it to complete.';
-        } else {
+          statusEl.textContent = data.message || 'A pipeline for this topic is already running.';
+          if (data.run_id) {
+            _pollRunId = data.run_id;
+            _pollInterval = setInterval(() => pollStatus(_pollRunId, statusEl, btn, e.target), 15000);
+          } else {
+            btn.disabled = false;
+            btn.textContent = 'Run Research';
+          }
+          return;
+        }
+
+        if (!response.ok) {
           statusEl.className = 'status error';
           statusEl.textContent = data.error || data.message || 'Something went wrong. Please try again.';
+          btn.disabled = false;
+          btn.textContent = 'Run Research';
+          return;
         }
+
       } catch (err) {
-        // Connection dropped — pipeline likely still running on the server.
-        // Do NOT re-enable the button; show a warning instead of "retry".
         statusEl.className = 'status error';
-        statusEl.innerHTML = '<strong>Connection lost.</strong> The pipeline is likely still running on the server — do not resubmit. Check your GCS bucket for results once complete.';
-        return; // skip finally so button stays disabled
-      } finally {
+        statusEl.textContent = 'Could not reach the server. Check your connection and try again.';
         btn.disabled = false;
         btn.textContent = 'Run Research';
+        return;
       }
+
+      // Pipeline started — switch button label and begin polling
+      btn.innerHTML = '<span class="spinner"></span>Running…';
+      _pollRunId = data.run_id;
+
+      statusEl.className = 'status running';
+      statusEl.innerHTML =
+        `<span class="spinner"></span><strong>Pipeline started</strong> — ` +
+        `you can close this tab; results save automatically to GCS.<br>` +
+        `<div class="run-id">Run ID: ${_pollRunId}</div>`;
+      showProgress(2, 'Initialising…');
+
+      // Poll every 15 seconds
+      pollStatus(_pollRunId, statusEl, btn, e.target);
+      _pollInterval = setInterval(() => pollStatus(_pollRunId, statusEl, btn, e.target), 15000);
+
+      // Safety stop after 90 min
+      setTimeout(() => {
+        stopPolling();
+        if (statusEl.className.includes('running')) {
+          statusEl.className = 'status error';
+          statusEl.innerHTML =
+            `<strong>Polling timed out after 90 min.</strong> ` +
+            `The pipeline may still be running. Check GCS for results.<br>` +
+            `<div class="run-id">Run ID: ${_pollRunId}</div>`;
+          btn.disabled = false;
+          btn.textContent = 'Run Research';
+          hideProgress();
+        }
+      }, 90 * 60 * 1000);
     });
   </script>
 </body>

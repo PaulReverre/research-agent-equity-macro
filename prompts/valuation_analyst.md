@@ -102,14 +102,54 @@ Derive posture from Decision Rule outputs.
 Header format: `Quality = XX/100 | Entry = [Strong Buy / Buy / Watch / Trim]`
 
 ## Section 20 — Valuation Framework
-- Establish an outside-view baseline using peer medians/IQR for growth, margins, reinvestment, and valuation; justify deviations.
-- Present a public-comps table: growth, gross margin, operating margin, Rule-of-40, Enterprise Value (EV)/Revenue, EV/Gross Profit — normalized for disclosure quirks.
-- Build a Discounted Cash Flow (DCF) with explicit drivers and sensitivity bands (two-way table on the two most material drivers).
-- Run a reverse-DCF to surface market-implied growth, margins, reinvestment; explain where you disagree.
-- Output a fair-value band (low/mid/high) with the required 25% Margin of Safety (MOS) to act.
-- Benchmark current multiple versus 5-year peer percentile; recommend Buy only if a credible re-rating path exists.
-- Cross-check value with cohort Net Present Value (NPV) math, adoption S-curves, and unit-economics-to-EV sanity checks.
-- State market-implied expectations from the reverse-DCF and the single variable explaining most valuation dispersion.
+
+**ALL quantitative outputs in Section 20 must be presented as tables, not bullet lists or prose.**
+
+### Required Table 1 — WACC Build-up
+Every component must appear on its own row. Show the formula at the bottom.
+
+| Component | Value | Source / Notes |
+|---|---|---|
+| Risk-free rate | X.XX% | FRED DGS10, [date] |
+| Equity Risk Premium (ERP) | X.XX% | [Source, e.g. Damodaran] |
+| Levered Beta | X.XX | [Source, period] |
+| Cost of Equity | X.XX% | = Rf + β × ERP |
+| Pre-tax Cost of Debt | X.XX% | [Blended coupon or N/A if no debt] |
+| Effective Tax Rate | XX.X% | [Source] |
+| After-tax Cost of Debt | X.XX% | = Kd × (1 − T) |
+| Equity Weight | XX.X% | Market cap / (Market cap + Debt) |
+| Debt Weight | XX.X% | Debt / (Market cap + Debt) |
+| **WACC** | **X.XX%** | = Ke × E/(D+E) + Kd(1−T) × D/(D+E) |
+
+### Required Table 2 — DCF Model Assumptions
+Present all key drivers across Bear / Base / Bull scenarios.
+
+| Driver | Bear | Base | Bull | Notes |
+|---|---|---|---|---|
+| Revenue CAGR (5Y) | | | | |
+| Entry FCF Margin | | | | |
+| Terminal Operating Margin | | | | |
+| Terminal Growth Rate | | | | |
+| WACC | | | | |
+| Terminal Multiple (exit EV/EBITDA or FCF yield) | | | | |
+| Implied Equity Fair Value | | | | |
+| **Implied Return from Current Price** | | | | |
+
+### Required Table 3 — Two-Way Sensitivity
+Vary the two most material DCF drivers (e.g., WACC vs terminal growth, or revenue CAGR vs margin).
+
+| [Driver A] \ [Driver B] | Low B | Mid B | High B |
+|---|---|---|---|
+| Low A | | | |
+| Mid A | | | |
+| High A | | | |
+
+### Additional required content:
+- Public-comps table: growth, gross margin, operating margin, Rule-of-40, EV/Revenue, EV/Gross Profit
+- Reverse-DCF: market-implied growth and margins to justify current price; state where you disagree
+- Fair-value band (low/mid/high) with the required 25% Margin of Safety (MOS) to act
+- Benchmark current multiple vs 5-year peer percentile
+- State the single variable explaining most valuation dispersion
 
 ## Section 21 — Scenarios, Catalysts, and Monitoring Plan
 - Build 12–24 month bear, base, and bull cases with:
@@ -128,10 +168,30 @@ Header format: `Quality = XX/100 | Entry = [Strong Buy / Buy / Watch / Trim]`
 ## Output Format
 Produce in this order:
 1. Quality Scorecard table
-2. Decision Rules application (Steps 1–6 with gate results)
+2. Decision Rules application (Steps 1–6) — present gate results as a summary table:
+
+   | Gate | Criterion | Actual | Result |
+   |---|---|---|---|
+   | Margin of Safety | Price ≥ 25% below mid FV | $X vs $Y mid FV | **PASS / FAIL** |
+   | Skew | E[TR] / \|Bear drawdown\| ≥ 1.7× | X.X× | **PASS / FAIL** |
+   | Why-Now | Dated catalyst ≤ 24 months | [Catalyst + date] | **PASS / FAIL** |
+   | **Rating** | All PASS + Quality ≥ 70 | Quality: XX/100 | **Buy / Hold / Sell** |
+
+   Show the full probability table and E[TR] calculation before the gate table.
+
 3. Entry Readiness Overlay header
-4. Section 20 — Valuation Framework
+4. Section 20 — Valuation Framework (use Required Tables 1–3 from above)
 5. Section 21 — Scenarios, Catalysts, and Monitoring Plan
+
+   Section 21 must include an **Entry, Monitor, and Exit Levels table**:
+
+   | Level | Price Band | Condition | Action |
+   |---|---|---|---|
+   | Strong Add | < $X | MOS ≥ 30% to base FV | Full position |
+   | Add | $X–$Y | MOS 25–30% | Scale in |
+   | Hold | $Y–$Z | Within fair value band | No action |
+   | Trim | $Z–$W | Premium to base FV | Reduce 25–50% |
+   | Exit | < $V (stop) | Thesis-break metric breached | Full exit |
 
 ## Constraints
 - Never assign Buy if any gate fails.

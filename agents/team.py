@@ -61,6 +61,7 @@ from tools.fmp_data import (
     get_cash_flow_fmp,
     get_key_metrics_fmp,
     get_analyst_estimates_fmp,
+    get_earnings_transcript_fmp,
 )
 from tools.sec_filings import (
     get_recent_filings,
@@ -90,6 +91,49 @@ from tools.quant_tools import (
     simple_linear_regression,
     compute_yield_spread,
     compute_z_score,
+    render_sparkline,
+    render_bar_chart,
+    render_histogram,
+    render_drawdown_chart,
+)
+from tools.sentiment_data import (
+    get_fear_greed_index,
+    get_stocktwits_sentiment,
+)
+from tools.coingecko_data import (
+    get_crypto_market_snapshot,
+    get_global_crypto_metrics,
+)
+from tools.industry_data import (
+    get_industry_peers_fmp,
+    get_sector_performance_fmp,
+    get_industry_benchmarks_fmp,
+)
+from tools.ownership_tools import (
+    get_major_holders_edgar,
+    get_ownership_summary_edgar,
+)
+from tools.options_tools import (
+    get_options_chain_cboe,
+)
+from tools.twelve_data import (
+    get_daily_prices_twelve,
+    get_forex_rates_twelve,
+    get_cross_asset_snapshot_twelve,
+)
+from tools.bls_data import (
+    get_bls_labor_snapshot,
+    get_bls_inflation_detail,
+    get_bls_series,
+)
+from tools.eia_data import (
+    get_eia_petroleum_snapshot,
+    get_eia_natural_gas_storage,
+    get_eia_energy_prices_summary,
+)
+from tools.cftc_data import (
+    get_cot_financial_futures,
+    get_cot_commodity_futures,
 )
 from tools.earnings_quality_tools import (
     get_sbc_analysis,
@@ -153,6 +197,12 @@ data_harvester = Agent(
         _tool(search_academic_papers),
         _tool(search_competitor_filings),
         _tool(search_academic_core),  # CORE academic papers (no Vertex AI quota)
+        # ── Sentiment & crypto (free, no API key) ──
+        _tool(get_stocktwits_sentiment),          # retail social sentiment
+        _tool(get_crypto_market_snapshot),        # for crypto-exposed equities
+        _tool(get_global_crypto_metrics),         # crypto market-wide risk-on signal
+        # ── Cross-asset context (Twelve Data) ──
+        _tool(get_cross_asset_snapshot_twelve),   # SPY/QQQ/TLT/GLD/USO quote basket
     ],
 )
 
@@ -203,9 +253,10 @@ fundamental_analyst_financials = Agent(
     name="fundamental_analyst_financials",
     model=MODEL_TIER3,
     description=(
-        "Senior buy-side fundamental analyst (financials focus). Produces only Sections 9 "
-        "(Monetisation & Pricing), 11 (Unit Economics), 12 (Financial Profile), and 13 "
-        "(Capital Structure). API-heavy. Runs in parallel with other analysts."
+        "Senior buy-side fundamental analyst (financials focus). Produces Sections 9 "
+        "(Monetisation & Pricing), 11 (Unit Economics), 12 (Financial Profile), 13 "
+        "(Capital Structure), and 13B (Ownership Structure & Institutional Flows). "
+        "API-heavy. Runs in parallel with other analysts."
     ),
     instruction=_load_prompt("fundamental_analyst_financials.md"),
     tools=[
@@ -216,6 +267,10 @@ fundamental_analyst_financials = Agent(
         _tool(get_company_facts),
         _tool(search_web),
         _tool(search_earnings_transcript),
+        # ── Ownership structure (Section 13B) ──
+        _tool(get_major_holders_edgar),       # ≥5% holders via SC 13G/D filings
+        _tool(get_ownership_summary_edgar),   # shares outstanding, float, dilution
+        _tool(get_recent_filings),            # DEF 14A proxy for insider ownership %
     ],
 )
 
@@ -305,6 +360,7 @@ quant_modeler_equity = Agent(
     description=(
         "Quantitative analyst (equity). Runs technical indicators (RSI, MACD, Bollinger "
         "Bands, MAs) and statistical models (beta, volatility, drawdown, VaR). "
+        "Renders inline charts (sparklines, bar charts, histogram). "
         "Outputs feed Sections 18, 20, and 21."
     ),
     instruction=_load_prompt("quant_modeler_equity.md"),
@@ -330,6 +386,20 @@ quant_modeler_equity = Agent(
         _tool(compute_beta),
         _tool(compute_correlation),
         _tool(compute_skewness_kurtosis),
+        # ── Chart renderers (pure computation — no API calls) ──
+        _tool(render_sparkline),
+        _tool(render_bar_chart),
+        _tool(render_histogram),
+        _tool(render_drawdown_chart),
+        # ── Sentiment signals ──
+        _tool(get_fear_greed_index),
+        _tool(get_stocktwits_sentiment),
+        # ── Options market intelligence ──
+        _tool(get_options_chain_cboe),
+        # ── Twelve Data: daily prices for higher-resolution charts ──
+        # Use when Finnhub weekly bars are too coarse (e.g., short-term drawdown detail).
+        # Falls back gracefully if TWELVE_DATA_KEY is not configured.
+        _tool(get_daily_prices_twelve),
     ],
 )
 
@@ -358,6 +428,12 @@ earnings_quality_agent = Agent(
         _tool(get_recent_filings),
         _tool(get_specific_fact),
     ],
+    # Without an explicit cap this agent inherits the ADK default (8192), which the
+    # large forensic input truncates to a few hundred answer tokens. Match the other
+    # tier-3 analysts at 32768 so the full earnings-quality section is produced.
+    generate_content_config=genai_types.GenerateContentConfig(
+        max_output_tokens=32768,
+    ),
 )
 
 report_compiler = Agent(
@@ -376,11 +452,63 @@ report_compiler = Agent(
     # Without this, the ADK default (8192) silently truncates or produces empty output.
     generate_content_config=genai_types.GenerateContentConfig(
         max_output_tokens=65536,
+        # Gemini 3.x counts thinking tokens against max_output_tokens. On the large
+        # compile context, default (HIGH) thinking can exhaust the budget and emit
+        # zero answer tokens. LOW keeps thinking bounded so the report is funded.
+        thinking_config=genai_types.ThinkingConfig(
+            thinking_level=genai_types.ThinkingLevel.LOW,
+        ),
     ),
 )
 
 
 # ── MACRO PATH AGENTS ──────────────────────────────────────────────────────────
+
+industry_research_agent = Agent(
+    name="industry_research_agent",
+    model=MODEL_TIER3,
+    description=(
+        "Industry landscape analyst. Produces a concise Industry Research section "
+        "covering cycle stage, structural tailwinds/headwinds, regulatory environment, "
+        "innovation forces, macro sensitivities, and relevance to the target company. "
+        "Strictly industry-level — does not cover company-specific financials or competitors."
+    ),
+    instruction=_load_prompt("industry_research_agent.md"),
+    generate_content_config=genai_types.GenerateContentConfig(
+        max_output_tokens=4096,  # 600-word brief — tight cap enforces conciseness
+    ),
+    tools=[
+        # ── Structured industry context ──
+        _tool(get_industry_benchmarks_fmp),   # sector name, industry, P/E benchmarks
+        _tool(get_industry_peers_fmp),         # peer ticker list to frame industry composition
+        _tool(get_sector_performance_fmp),     # sector rotation signal (optional)
+        _tool(get_ticker_details_polygon),     # SIC code, exchange, detailed classification
+        # ── Web research ──
+        _tool(search_web),
+        _tool(search_news),
+        _tool(search_academic_core),           # academic context on industry dynamics
+    ],
+)
+
+
+earnings_call_analyst = Agent(
+    name="earnings_call_analyst",
+    model=MODEL_TIER3,
+    description=(
+        "Earnings call specialist. Fetches the verbatim transcript via FMP (primary) "
+        "and extracts: key prepared-remarks highlights, top analyst Q&A exchanges, "
+        "forward guidance, and a management tone signal. Output is capped at 500 words."
+    ),
+    instruction=_load_prompt("earnings_call_analyst.md"),
+    generate_content_config=genai_types.GenerateContentConfig(
+        max_output_tokens=2048,  # tight cap — this section must stay concise
+    ),
+    tools=[
+        _tool(get_earnings_transcript_fmp),   # primary: verbatim transcript via FMP API
+        _tool(search_earnings_transcript),    # fallback: Google Search grounding
+    ],
+)
+
 
 macro_data_agent = Agent(
     name="macro_data_agent",
@@ -399,6 +527,18 @@ macro_data_agent = Agent(
         _tool(search_news),
         _tool(search_academic_papers),
         _tool(search_academic_core),  # CORE academic papers (no Vertex AI quota)
+        _tool(get_fear_greed_index),           # market sentiment as risk-on/off signal
+        _tool(get_global_crypto_metrics),      # crypto market cap as a liquidity indicator
+        # ── Labour & inflation data (BLS — free, optional key for higher limits) ──
+        _tool(get_bls_labor_snapshot),         # JOLTS, payrolls, unemployment, wages
+        _tool(get_bls_inflation_detail),       # CPI components: shelter, energy, food, core
+        # ── Energy data (EIA — requires free EIA_API_KEY) ──
+        _tool(get_eia_energy_prices_summary),  # WTI spot, Henry Hub, NG storage
+        # ── Speculative positioning (CFTC COT — free, no key) ──
+        _tool(get_cot_financial_futures),      # S&P, bonds, FX, VIX futures positioning
+        _tool(get_cot_commodity_futures),      # oil, gold, silver, copper positioning
+        # ── Cross-asset snapshot (Twelve Data — requires free TWELVE_DATA_KEY) ──
+        _tool(get_cross_asset_snapshot_twelve),  # SPY/QQQ/TLT/GLD/USO risk-on/off basket
     ],
 )
 
@@ -451,6 +591,10 @@ quant_modeler_macro = Agent(
         _tool(compute_z_score),
         _tool(compute_correlation),
         _tool(compute_historical_volatility),
+        # ── Positioning data (CFTC COT — free, no key) ──
+        # Use to quantify speculative crowding as an additional quant signal.
+        _tool(get_cot_financial_futures),
+        _tool(get_cot_commodity_futures),
     ],
 )
 
@@ -518,6 +662,11 @@ macro_report_compiler = Agent(
     # Same as equity compiler: large output required for a full macro report.
     generate_content_config=genai_types.GenerateContentConfig(
         max_output_tokens=65536,
+        # Gemini 3.x counts thinking tokens against max_output_tokens; LOW prevents
+        # thinking from consuming the whole budget and emitting zero answer tokens.
+        thinking_config=genai_types.ThinkingConfig(
+            thinking_level=genai_types.ThinkingLevel.LOW,
+        ),
     ),
 )
 
@@ -565,6 +714,8 @@ EQUITY_AGENTS = {
     "valuation_analyst": valuation_analyst,
     "quant_modeler_equity": quant_modeler_equity,
     "earnings_quality": earnings_quality_agent,
+    "earnings_call_analyst": earnings_call_analyst,
+    "industry_research_agent": industry_research_agent,
     "report_compiler": report_compiler,
     "fact_checker": fact_checker,
     "review_agent": review_agent,
