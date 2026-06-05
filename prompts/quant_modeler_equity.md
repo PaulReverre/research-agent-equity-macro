@@ -202,3 +202,4 @@ At the end, produce a **Quant Dashboard** — a single summary table with the mo
 - Do not repeat work from the Earnings Quality & Alpha Signals agent (no GAAP/non-GAAP analysis here).
 - If a calculation cannot be performed due to missing data, state this clearly and provide the closest available proxy.
 - All statistical tests: use 95% confidence as default; state when you use a different threshold and why.
+- **NEVER use LaTeX math notation** (`$...$`, `\times`, `\sigma`, `R^2`, `2\sigma`, `\geq`, etc.) — the PDF is rendered via HTML and shows it as raw source. Use Unicode glyphs instead: `σ` (not `\sigma`), `²`/`³` for superscripts (write `R²`, `2σ`), `×` (not `\times`), `≥`/`≤`, `%`. Write Bollinger bands as "20-day, 2σ" and R-squared as "R²".

@@ -55,7 +55,7 @@ This report was produced by a multi-agent AI research pipeline:
 - **Fact Checker + Review Agent** — reviewed for accuracy, consistency, and coherence
 
 #### Data Sources
-Structured: Yahoo Finance (prices, financials, valuation multiples), Alpha Vantage (company overview, income statements, EPS history), SEC EDGAR (10-K, 10-Q, DEF 14A, Form 4, 8-K filings), FRED (macro data series).
+Structured: Finnhub, Financial Modeling Prep (FMP), and Polygon (prices, financials, valuation multiples, EPS history, company profile), SEC EDGAR (10-K, 10-Q, DEF 14A, Form 4, 8-K filings), FRED (macro data series), NewsAPI (news flow).
 Web: Google Search grounding via Vertex AI (news, analyst reports, transcripts, academic papers, competitor filings).
 
 #### Coverage Summary
@@ -169,6 +169,7 @@ Begin the memo with the following lines (output them as raw markdown — do NOT 
 - Never edit the content of any section — compile only.
 - **NEVER wrap your output in a markdown code fence.** Do not open your response with ` ```markdown `, ` ``` `, or any other code block delimiter. Your entire response IS the markdown document — output it as raw text.
 - **NEVER include tool call syntax or Python code in your output.** Do not write `print(...)`, `save_report(...)`, or any function calls. Only output the report content itself.
+- **NEVER use LaTeX math notation.** The PDF is rendered via HTML and cannot display math — `$...$`, `\times`, `\geq`, `\leq`, `\%`, `\sigma`, `R^2`, `2\sigma`, etc. will appear as raw source text. Use Unicode glyphs and plain text instead: `×` (not `\times`), `≥`/`≤` (not `\geq`/`\leq`), `%` (not `\%`), `σ` (not `\sigma`), `²`/`³` for superscripts (not `^2`/`^3`), and write currency as plain `$104.50` (no surrounding `$...$`).
 - If two sections contradict each other, do not resolve the contradiction — flag it in a note: `[COMPILER NOTE: Sections X and Y contain conflicting data — flagged for Review Agent.]` and include it in the Analyst-Level Discrepancies sub-section of the Research Methodology.
 - Never produce a memo without the Executive Summary at the top.
 - Never produce a memo without the Research Methodology section.

@@ -919,3 +919,250 @@ def render_histogram(
     lines.append(f"\n  n={len(values)}, mean={round(mean_v, 2)}{unit}")
     lines.append("```")
     return "\n".join(lines)
+
+
+# ── Candlestick + drawdown chart (SVG, deterministic — not LLM-pasted) ──────────
+# These are injected into the report directly from main.py using OHLCV bars from
+# get_historical_ohlcv_polygon(). SVG is used (not a Unicode sparkline) because a
+# candlestick is inherently 2-D; WeasyPrint renders inline <svg> natively, so no
+# plotting dependency (matplotlib/mplfinance) is needed.
+
+def _ms_to_date(ms: int) -> str:
+    return datetime.datetime.utcfromtimestamp(ms / 1000).date().isoformat()
+
+
+def detect_drawdowns(
+    dates: list[str],
+    closes: list[float],
+    top_n: int = 5,
+    min_depth: float = 0.05,
+) -> list[dict]:
+    """
+    Identify peak-to-recovery drawdown episodes from a close-price series.
+
+    A drawdown opens when price falls below a running peak and closes when price
+    recovers to that peak (or the series ends, → "ongoing"). For each episode we
+    record peak/trough/recovery dates, depth (%), and how long recovery took.
+
+    Args:
+        dates:     Ordered "YYYY-MM-DD" strings, aligned with `closes`.
+        closes:    Ordered close prices.
+        top_n:     Return the N deepest episodes.
+        min_depth: Ignore episodes shallower than this (e.g. 0.05 = 5%).
+
+    Returns:
+        List of episode dicts (deepest first), each with peak/trough/recovery
+        dates & prices, `depth` (negative fraction), `decline_days`,
+        `recovery_days` (None if ongoing), `underwater_days`, and `recovered`.
+    """
+    n = len(closes)
+    if n < 2 or len(dates) != n:
+        return []
+
+    def _d(s: str) -> datetime.date:
+        return datetime.date.fromisoformat(s)
+
+    episodes: list[dict] = []
+    peak_i = 0
+    i = 1
+    while i < n:
+        if closes[i] >= closes[peak_i]:
+            peak_i = i
+            i += 1
+            continue
+        # Below the peak — walk forward to the trough and (maybe) recovery.
+        trough_i = i
+        j = i
+        while j < n and closes[j] < closes[peak_i]:
+            if closes[j] < closes[trough_i]:
+                trough_i = j
+            j += 1
+        recovered = j < n
+        depth = (closes[trough_i] - closes[peak_i]) / closes[peak_i]
+        end_i = j if recovered else n - 1
+        episodes.append({
+            "peak_date": dates[peak_i], "peak": round(closes[peak_i], 2),
+            "trough_date": dates[trough_i], "trough": round(closes[trough_i], 2),
+            "recovery_date": dates[j] if recovered else None,
+            "depth": round(depth, 4),
+            "decline_days": (_d(dates[trough_i]) - _d(dates[peak_i])).days,
+            "recovery_days": (_d(dates[j]) - _d(dates[trough_i])).days if recovered else None,
+            "underwater_days": (_d(dates[end_i]) - _d(dates[peak_i])).days,
+            "recovered": recovered,
+        })
+        if not recovered:
+            break
+        peak_i = j
+        i = j + 1
+
+    episodes = [e for e in episodes if e["depth"] <= -abs(min_depth)]
+    episodes.sort(key=lambda e: e["depth"])  # most negative (deepest) first
+    return episodes[:top_n]
+
+
+def _xml_escape(s: str) -> str:
+    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def render_candlestick_svg(
+    bars: list[dict],
+    title: str = "",
+    drawdowns: Optional[list[dict]] = None,
+    width: int = 760,
+    height: int = 420,
+    max_candles: int = 130,
+) -> str:
+    """
+    Render an OHLC candlestick chart as a standalone SVG string, with the major
+    drawdown episodes shaded and annotated (depth + recovery time).
+
+    Args:
+        bars:        Polygon-style OHLCV bars (dicts with t/o/h/l/c; t = ms epoch),
+                     in ascending date order.
+        title:       Chart title.
+        drawdowns:   Output of detect_drawdowns(); the deepest few are highlighted.
+        max_candles: Bars are aggregated into at most this many candles for legible
+                     bodies (drawdown overlays still use the true dates).
+
+    Returns:
+        An `<svg>…</svg>` string (raw HTML block) ready to embed in the PDF markdown.
+        Returns "" if there is insufficient data.
+    """
+    def _bar_date(b: dict) -> str:
+        if b.get("date"):
+            return str(b["date"])[:10]
+        return _ms_to_date(b["t"])
+
+    bars = [b for b in bars
+            if all(k in b for k in ("o", "h", "l", "c")) and ("t" in b or b.get("date"))]
+    if len(bars) < 2:
+        return ""
+
+    # Aggregate to keep candle bodies readable (open=first, high=max, low=min, close=last).
+    n = len(bars)
+    group = max(1, math.ceil(n / max_candles))
+    candles: list[dict] = []
+    for k in range(0, n, group):
+        chunk = bars[k:k + group]
+        candles.append({
+            "start": _bar_date(chunk[0]),
+            "end": _bar_date(chunk[-1]),
+            "o": float(chunk[0]["o"]),
+            "h": max(float(c["h"]) for c in chunk),
+            "l": min(float(c["l"]) for c in chunk),
+            "c": float(chunk[-1]["c"]),
+        })
+    m = len(candles)
+    end_dates = [c["end"] for c in candles]
+
+    # Geometry.
+    left, right, top, bottom = 58, 16, 44, 52
+    plot_w = width - left - right
+    plot_h = height - top - bottom
+    lo = min(c["l"] for c in candles)
+    hi = max(c["h"] for c in candles)
+    pad = (hi - lo) * 0.04 or 1.0
+    lo -= pad
+    hi += pad
+
+    def x_of(idx: float) -> float:
+        return left + (idx + 0.5) / m * plot_w
+
+    def y_of(price: float) -> float:
+        return top + (hi - price) / (hi - lo) * plot_h
+
+    def date_to_idx(date_str: str) -> int:
+        # First candle whose end-date is >= the target date (clamped).
+        for idx, ed in enumerate(end_dates):
+            if ed >= date_str:
+                return idx
+        return m - 1
+
+    body_w = max(1.2, plot_w / m * 0.62)
+    parts: list[str] = []
+    parts.append(
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
+        f'preserveAspectRatio="xMidYMid meet" '
+        f'style="display:block;width:100%;height:auto;max-width:{width}px" '
+        f'font-family="Liberation Sans, Arial, sans-serif">'
+    )
+    parts.append(f'<rect x="0" y="0" width="{width}" height="{height}" fill="#ffffff"/>')
+    if title:
+        parts.append(
+            f'<text x="{left}" y="24" font-size="14" font-weight="bold" '
+            f'fill="#222">{_xml_escape(title)}</text>'
+        )
+
+    # Y gridlines + price labels.
+    for g in range(5):
+        price = lo + (hi - lo) * g / 4
+        y = y_of(price)
+        parts.append(
+            f'<line x1="{left}" y1="{y:.1f}" x2="{left + plot_w}" y2="{y:.1f}" '
+            f'stroke="#e6e6e6" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{left - 6}" y="{y + 3:.1f}" font-size="9" text-anchor="end" '
+            f'fill="#777">${price:,.0f}</text>'
+        )
+
+    # Drawdown shading + annotations (top 3 deepest, to avoid clutter).
+    amber = "#ff7f0e"
+    label_rows = 0
+    for dd in (drawdowns or [])[:3]:
+        p_idx = date_to_idx(dd["peak_date"])
+        t_idx = date_to_idx(dd["trough_date"])
+        r_idx = date_to_idx(dd["recovery_date"]) if dd.get("recovery_date") else m - 1
+        x0 = x_of(p_idx) - body_w / 2
+        x1 = x_of(r_idx) + body_w / 2
+        parts.append(
+            f'<rect x="{x0:.1f}" y="{top}" width="{max(1.0, x1 - x0):.1f}" height="{plot_h}" '
+            f'fill="{amber}" fill-opacity="0.10"/>'
+        )
+        # Marker line at the trough.
+        xt = x_of(t_idx)
+        parts.append(
+            f'<line x1="{xt:.1f}" y1="{top}" x2="{xt:.1f}" y2="{top + plot_h}" '
+            f'stroke="{amber}" stroke-width="1" stroke-dasharray="3,3" stroke-opacity="0.6"/>'
+        )
+        rec = (f'{dd["recovery_days"]}d to recover'
+               if dd.get("recovered") else "not yet recovered")
+        label = f'{dd["depth"] * 100:.1f}% · {rec}'
+        ly = top + 12 + label_rows * 14
+        label_rows += 1
+        parts.append(
+            f'<text x="{xt + 3:.1f}" y="{ly:.1f}" font-size="9" fill="#b35900">'
+            f'{_xml_escape(label)}</text>'
+        )
+
+    # Candles.
+    for idx, c in enumerate(candles):
+        xc = x_of(idx)
+        up = c["c"] >= c["o"]
+        color = "#2ca02c" if up else "#d62728"
+        parts.append(
+            f'<line x1="{xc:.1f}" y1="{y_of(c["h"]):.1f}" x2="{xc:.1f}" '
+            f'y2="{y_of(c["l"]):.1f}" stroke="{color}" stroke-width="1"/>'
+        )
+        y_open, y_close = y_of(c["o"]), y_of(c["c"])
+        by = min(y_open, y_close)
+        bh = max(1.0, abs(y_close - y_open))
+        parts.append(
+            f'<rect x="{xc - body_w / 2:.1f}" y="{by:.1f}" width="{body_w:.1f}" '
+            f'height="{bh:.1f}" fill="{color}"/>'
+        )
+
+    # X date labels (first, mid, last).
+    for idx in (0, m // 2, m - 1):
+        parts.append(
+            f'<text x="{x_of(idx):.1f}" y="{top + plot_h + 16}" font-size="9" '
+            f'text-anchor="middle" fill="#777">{_xml_escape(end_dates[idx])}</text>'
+        )
+    # Legend.
+    parts.append(
+        f'<text x="{left}" y="{height - 8}" font-size="9" fill="#999">'
+        f'Green = up period · Red = down period · Amber band = major drawdown '
+        f'(peak→recovery)</text>'
+    )
+    parts.append('</svg>')
+    return "".join(parts)

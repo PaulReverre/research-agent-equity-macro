@@ -167,7 +167,9 @@ from tools.openfigi_data import get_figi_mapping
 from tools.worldbank_data import get_worldbank_macro_snapshot
 from tools.oecd_data import get_oecd_leading_indicators, get_oecd_economic_outlook
 from tools.stock_data import get_commodity_prices_alpha
-from tools.polygon_data import get_forex_snapshot_polygon
+from tools.polygon_data import get_forex_snapshot_polygon, get_historical_ohlcv_polygon
+from tools.twelve_data import get_daily_prices_twelve
+from tools.quant_tools import detect_drawdowns, render_candlestick_svg
 from tools.debug_report import (
     RunStats,
     create_run_stats,
@@ -1752,6 +1754,18 @@ async def _run_equity_pipeline(topic: str, run_id: str,
         )
 
     # ── Assemble final report ──────────────────────────────────────────────────
+    # The report_compiler emits its own "## Executive Summary" section (it improvises
+    # one — the orchestrator writes the canonical summary above, AFTER the compile
+    # step). Strip the compiler's duplicate so the report has exactly one executive
+    # summary instead of two back-to-back. count=1 + the lookahead-to-next-H2 keep
+    # this surgical; if no match is found, `compiled` is left untouched.
+    compiled = re.sub(
+        r'\n#{2,3}[ \t]+Executive Summary\b.*?(?=\n##[ \t]|\Z)',
+        '\n',
+        compiled,
+        count=1,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
     cost_section = format_cost_summary(run_stats) if run_stats is not None else ""
     return f"{exec_summary}\n\n---\n\n{compiled}", review_notes_text, cost_section
 
@@ -2325,6 +2339,93 @@ async def _run_macro_pipeline(topic: str, run_id: str,
     return compiled, review_notes_text, cost_section
 
 
+def _build_candlestick_block(ticker: str) -> str:
+    """Fetch OHLC history, detect major drawdowns, and return a Markdown block with
+    an inline SVG candlestick chart (drawdowns shaded + recovery times annotated)
+    plus a summary table. Returns "" if data is unavailable. Blocking — call via the
+    data executor.
+
+    Twelve Data is preferred (outputsize up to 5000 daily bars → full history since
+    IPO, so every major drawdown is captured); Polygon (2-year free tier) is the
+    fallback. Deterministic — never relies on the LLM to paste chart output.
+    """
+    bars: list[dict] = []
+    try:
+        td = get_daily_prices_twelve(ticker, days=5000)
+        recs = td.get("records") or []
+        if not td.get("error"):
+            for r in recs:
+                try:
+                    bars.append({
+                        "date": str(r["date"])[:10],
+                        "o": float(r["open"]), "h": float(r["high"]),
+                        "l": float(r["low"]), "c": float(r["close"]),
+                    })
+                except (KeyError, TypeError, ValueError):
+                    continue
+    except Exception as e:
+        logger.warning("[candlestick] Twelve Data fetch failed for %s: %s", ticker, e)
+
+    if len(bars) < 30:
+        try:
+            pg = get_historical_ohlcv_polygon(ticker, timespan="day")
+            res = pg.get("results") or []
+            if not pg.get("error"):
+                bars = []
+                for b in res:
+                    try:
+                        bars.append({
+                            "date": datetime.datetime.utcfromtimestamp(b["t"] / 1000).date().isoformat(),
+                            "o": float(b["o"]), "h": float(b["h"]),
+                            "l": float(b["l"]), "c": float(b["c"]),
+                        })
+                    except (KeyError, TypeError, ValueError):
+                        continue
+        except Exception as e:
+            logger.warning("[candlestick] Polygon fetch failed for %s: %s", ticker, e)
+
+    if len(bars) < 30:
+        logger.warning("[candlestick] insufficient OHLC data for %s — skipping chart", ticker)
+        return ""
+
+    dates = [b["date"] for b in bars]
+    closes = [b["c"] for b in bars]
+    dds = detect_drawdowns(dates, closes, top_n=5, min_depth=0.08)
+    svg = render_candlestick_svg(
+        bars,
+        title=f"{ticker.upper()} — Price Candlestick & Major Drawdowns",
+        drawdowns=dds,
+    )
+    if not svg:
+        return ""
+
+    lines = ["", "### Price Candlestick & Major Drawdowns", "", svg, ""]
+    if dds:
+        lines += ["| Peak | Trough | Depth | Recovery |", "|---|---|---|---|"]
+        for e in dds:
+            rec = (f"{e['recovery_days']}d (underwater {e['underwater_days']}d)"
+                   if e["recovered"] else "not yet recovered")
+            lines.append(
+                f"| {e['peak_date']} (${e['peak']:,.2f}) "
+                f"| {e['trough_date']} (${e['trough']:,.2f}) "
+                f"| {e['depth'] * 100:.1f}% | {rec} |"
+            )
+        lines.append("")
+    else:
+        lines += ["*No drawdown ≥ 8% over the available price history.*", ""]
+    return "\n".join(lines)
+
+
+def _inject_after_heading(md: str, heading_text: str, block: str) -> str:
+    """Insert `block` immediately after the first Markdown heading whose text
+    contains `heading_text`; if no such heading exists, append it at the end."""
+    pat = re.compile(rf'^#{{1,6}}[ \t]+.*{re.escape(heading_text)}.*$', re.MULTILINE | re.IGNORECASE)
+    m = pat.search(md)
+    if not m:
+        return md.rstrip() + "\n\n" + block + "\n"
+    return md[:m.end()] + "\n\n" + block + "\n" + md[m.end():]
+
+
 # ── Top-level pipeline runner ──────────────────────────────────────────────────
 
 async def run_research_pipeline(topic: str, report_type: str, run_id: str,
@@ -2496,8 +2597,26 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
         # .md file: full YAML + metadata block + compiled + review notes + cost
         final_report = _yaml_header + _meta_block + _compiled + _review_notes + _cost
 
-        # PDF: minimal YAML + compiled content only (no meta block, review notes, or cost)
-        _pdf_content = _pdf_yaml_header + _compiled
+        # Candlestick + drawdown chart (equity only). Built deterministically in
+        # Python (OHLC → SVG), injected into the PDF body after the Quant Appendix —
+        # never relies on the LLM to paste it, so it can't be dropped like the
+        # Unicode chart tools. Non-fatal: a data failure just omits the chart.
+        _chart_block = ""
+        if report_type == "equity":
+            try:
+                _chart_block = await asyncio.get_event_loop().run_in_executor(
+                    _DATA_EXECUTOR, lambda: _build_candlestick_block(topic)
+                )
+            except Exception as _chart_err:
+                logger.warning("[%s] candlestick chart failed (non-fatal): %s",
+                               run_id, _chart_err)
+        _pdf_compiled = (_inject_after_heading(_compiled, "Quant Appendix", _chart_block)
+                         if _chart_block else _compiled)
+
+        # PDF: minimal YAML + compiled content + run-cost section (no meta block or
+        # review notes). The token-cost table is reader-facing and requested in the
+        # PDF; pipeline-internal metadata and review notes stay .md-only.
+        _pdf_content = _pdf_yaml_header + _pdf_compiled + _cost
 
         identifier = topic.replace(" ", "-").replace("/", "-").lower()
         storage_result = save_report(

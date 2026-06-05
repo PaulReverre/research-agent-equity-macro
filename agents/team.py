@@ -340,7 +340,7 @@ valuation_analyst = Agent(
     instruction=_load_prompt("valuation_analyst.md"),
     # DCF models + scenario tables + scorecard can exceed 8K output tokens.
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=32768,
+        max_output_tokens=65536,
     ),
     tools=[
         _tool(get_quote_finnhub),
@@ -368,7 +368,16 @@ quant_modeler_equity = Agent(
     # 32768 is the safe ceiling for Gemini 3 Flash Preview (preview models may
     # reject values higher than their actual output token limit with INVALID_ARGUMENT).
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=32768,
+        max_output_tokens=65536,
+        # Gemini 3.x counts thinking tokens against max_output_tokens, and at the
+        # default (HIGH) thinking level this agent finishes its tables but drops the
+        # trailing Step-6 chart tool calls (sparkline/bar/histogram/drawdown) — the
+        # same late-truncation signature the compilers showed before this fix. LOW
+        # keeps thinking bounded so the render-tool calls and their pasted output
+        # are funded. Without it, charts silently never appear in the report.
+        thinking_config=genai_types.ThinkingConfig(
+            thinking_level=genai_types.ThinkingLevel.LOW,
+        ),
     ),
     tools=[
         _tool(get_historical_prices_finnhub),
@@ -432,7 +441,7 @@ earnings_quality_agent = Agent(
     # large forensic input truncates to a few hundred answer tokens. Match the other
     # tier-3 analysts at 32768 so the full earnings-quality section is produced.
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=32768,
+        max_output_tokens=65536,
     ),
 )
 
@@ -445,16 +454,18 @@ report_compiler = Agent(
         "Does not add analysis — compiles only."
     ),
     instruction=_load_prompt("report_compiler.md"),
-    tools=[
-        _tool(save_report),
-    ],
+    # No tools. The compiler's full report is captured from its TEXT output (main.py
+    # persists it). A registered-but-unused save_report tool destabilises this Gemini 3.x
+    # thinking model on the large verbatim-paste task — it stops early, emitting a
+    # truncated report or zero answer tokens (the EMPTY RESPONSE failure). Verified:
+    # same model/config with the tool truncates to ~4K tok; tool-less yields the full ~17K.
+    tools=[],
     # A full 21-section equity memo requires 15K–30K output tokens.
     # Without this, the ADK default (8192) silently truncates or produces empty output.
     generate_content_config=genai_types.GenerateContentConfig(
         max_output_tokens=65536,
-        # Gemini 3.x counts thinking tokens against max_output_tokens. On the large
-        # compile context, default (HIGH) thinking can exhaust the budget and emit
-        # zero answer tokens. LOW keeps thinking bounded so the report is funded.
+        # Gemini 3.x counts thinking tokens against max_output_tokens. LOW keeps thinking
+        # bounded so the full report is funded.
         thinking_config=genai_types.ThinkingConfig(
             thinking_level=genai_types.ThinkingLevel.LOW,
         ),
@@ -475,7 +486,7 @@ industry_research_agent = Agent(
     ),
     instruction=_load_prompt("industry_research_agent.md"),
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=4096,  # 600-word brief — tight cap enforces conciseness
+        max_output_tokens=65536,  # cap lifted — conciseness enforced by the prompt, not a hard token ceiling
     ),
     tools=[
         # ── Structured industry context ──
@@ -501,7 +512,7 @@ earnings_call_analyst = Agent(
     ),
     instruction=_load_prompt("earnings_call_analyst.md"),
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=2048,  # tight cap — this section must stay concise
+        max_output_tokens=65536,  # cap lifted — conciseness enforced by the prompt
     ),
     tools=[
         _tool(get_earnings_transcript_fmp),   # primary: verbatim transcript via FMP API
@@ -554,7 +565,7 @@ macro_analyst = Agent(
     # Full 8-section macro report can exceed 15K output tokens.
     # 32768 is the safe ceiling for Gemini 3 Flash Preview.
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=32768,
+        max_output_tokens=65536,
     ),
     tools=[
         _tool(get_series),
@@ -579,7 +590,7 @@ quant_modeler_macro = Agent(
     instruction=_load_prompt("quant_modeler_macro.md"),
     # Econometric models + source credibility output can exceed 8K tokens.
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=32768,
+        max_output_tokens=65536,
     ),
     tools=[
         _tool(get_series),
@@ -626,7 +637,9 @@ macro_mode_detector = Agent(
     ),
     instruction=_load_prompt("macro_mode_detector.md"),
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=128,
+        # Was 128 — far too tight for a Gemini 3.x thinking model: thinking can consume
+        # the whole budget and emit zero answer tokens (empty classification). Lifted.
+        max_output_tokens=65536,
     ),
     tools=[],  # Classification only — no external tools needed
 )
@@ -642,7 +655,7 @@ macro_signal_agent = Agent(
     ),
     instruction=_load_prompt("macro_signal_agent.md"),
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=4096,
+        max_output_tokens=65536,
     ),
     tools=[],  # Reads analyst output only — no external tools
 )
@@ -656,14 +669,15 @@ macro_report_compiler = Agent(
         "Does not add analysis — compiles only."
     ),
     instruction=_load_prompt("macro_report_compiler.md"),
-    tools=[
-        _tool(save_report),
-    ],
+    # No tools — see report_compiler above. A registered-but-unused save_report tool
+    # makes this Gemini 3.x thinking model truncate / return zero answer tokens on the
+    # large compile task. The report is captured from text output and persisted by main.py.
+    tools=[],
     # Same as equity compiler: large output required for a full macro report.
     generate_content_config=genai_types.GenerateContentConfig(
         max_output_tokens=65536,
-        # Gemini 3.x counts thinking tokens against max_output_tokens; LOW prevents
-        # thinking from consuming the whole budget and emitting zero answer tokens.
+        # Gemini 3.x counts thinking tokens against max_output_tokens; LOW keeps thinking
+        # bounded so the full report is funded.
         thinking_config=genai_types.ThinkingConfig(
             thinking_level=genai_types.ThinkingLevel.LOW,
         ),

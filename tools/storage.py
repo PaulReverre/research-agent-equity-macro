@@ -8,6 +8,7 @@ which is set from config.yaml during deployment.
 import os
 import datetime
 import json
+import re
 import subprocess
 import tempfile
 import time
@@ -555,6 +556,58 @@ body > p:first-of-type > em {
 """
 
 
+# LaTeX command → Unicode glyph map for the HTML/WeasyPrint PDF path.
+# WeasyPrint executes no JavaScript, so pandoc's default math output (MathJax/KaTeX
+# spans) never renders — raw TeX source like "$2.93\times$" or "R^2" leaks into the
+# PDF verbatim. Agents are also instructed (in the prompts) to avoid LaTeX, but this
+# is the deterministic safety net. NOTE: only apply on the HTML path — the .tex /
+# xelatex path renders real LaTeX math correctly and must NOT be sanitized.
+_LATEX_TOKEN_MAP = {
+    r"\times": "×", r"\cdot": "·", r"\div": "÷", r"\pm": "±", r"\mp": "∓",
+    r"\geq": "≥", r"\ge": "≥", r"\leq": "≤", r"\le": "≤", r"\neq": "≠",
+    r"\approx": "≈", r"\sim": "~", r"\propto": "∝", r"\infty": "∞",
+    r"\rightarrow": "→", r"\to": "→", r"\leftarrow": "←", r"\Rightarrow": "⇒",
+    r"\alpha": "α", r"\beta": "β", r"\gamma": "γ", r"\delta": "δ", r"\Delta": "Δ",
+    r"\epsilon": "ε", r"\theta": "θ", r"\lambda": "λ", r"\mu": "μ", r"\rho": "ρ",
+    r"\sigma": "σ", r"\Sigma": "Σ", r"\tau": "τ", r"\phi": "φ", r"\omega": "ω",
+    r"\%": "%", r"\$": "$", r"\&": "&", r"\#": "#", r"\_": "_",
+    r"\,": " ", r"\;": " ", r"\:": " ", r"\!": "", r"\quad": "  ", r"\qquad": "    ",
+    r"\left": "", r"\right": "",
+}
+_SUPERSCRIPT_MAP = {"0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+                    "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "n": "ⁿ"}
+
+
+def _sanitize_latex_for_html(md: str) -> str:
+    """Convert LaTeX math/markup the LLM may emit into plain Unicode so it renders
+    in the (JS-free) WeasyPrint PDF instead of leaking as raw source."""
+    def _conv(fragment: str) -> str:
+        # Superscripts: ^2, ^{2}, ^{th} → ², etc. (single-char or short braces).
+        fragment = re.sub(r"\^\{([0-9n]+)\}",
+                          lambda m: "".join(_SUPERSCRIPT_MAP.get(c, c) for c in m.group(1)),
+                          fragment)
+        fragment = re.sub(r"\^([0-9n])", lambda m: _SUPERSCRIPT_MAP.get(m.group(1), m.group(1)),
+                          fragment)
+        for tok, glyph in _LATEX_TOKEN_MAP.items():
+            fragment = fragment.replace(tok, glyph)
+        return fragment
+
+    # 0) Protect escaped dollars (\$ = literal "$", common inside math like
+    #    "$\$104.50 = 32.4\%$"). Leaving them in would confuse the $...$ matcher
+    #    below, since its interior class excludes "$". Restored at the end.
+    _DLR = "\x00DLR\x00"
+    md = md.replace(r"\$", _DLR)
+    # 1) Inline math spans: $...$ whose interior contains a LaTeX command (\) or a
+    #    superscript (^). This avoids matching ordinary currency like "$104.50".
+    md = re.sub(r"\$([^$\n]*?(?:\\|\^)[^$\n]*?)\$", lambda m: _conv(m.group(1)), md)
+    # 2) Any remaining bare LaTeX tokens outside math (e.g. table cells written as
+    #    "4.49\% + (1.35 \times 4.60\%)" with no surrounding $).
+    md = _conv(md)
+    # 3) Drop stray empty-bold artifacts (e.g. "[PASS]****").
+    md = re.sub(r"\*{4,}", "", md)
+    return md.replace(_DLR, "$")
+
+
 def save_pdf_report(
     md_content: str,
     report_type: str,
@@ -586,6 +639,9 @@ def save_pdf_report(
                 _pandoc_md[:_body_split]
                 + _pandoc_md[_body_split:].replace('\n\n---\n', '\n\n- - -\n')
             )
+
+        # Convert any LaTeX math/markup to Unicode — WeasyPrint can't render math.
+        _pandoc_md = _sanitize_latex_for_html(_pandoc_md)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             md_path = os.path.join(tmpdir, "report.md")
