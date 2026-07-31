@@ -16,8 +16,10 @@ from typing import Optional
 
 # Import our other tools for data fetching
 from tools.sec_filings import get_specific_fact, get_recent_filings
+from tools.http_client import handle_api_errors
 
 
+@handle_api_errors("EarningsQuality get_sbc_analysis")
 def get_sbc_analysis(ticker: str) -> dict:
     """
     Analyze Share-Based Compensation (SBC) burden.
@@ -79,9 +81,13 @@ def get_sbc_analysis(ticker: str) -> dict:
             "sbc_pct_of_gross_profit": sbc_pct_gross_profit,
         })
 
-    # Determine flag level based on most recent year
-    flag = "🟢 Clean"
-    if analyses:
+    # Determine flag level based on most recent year. With no EDGAR data
+    # (e.g., Canadian/IFRS filers where us-gaap concepts 404), report the gap
+    # explicitly — defaulting to "Clean" would be a silent false negative.
+    if not analyses:
+        flag = "⚪ No data — SBC facts unavailable from SEC EDGAR for this ticker"
+    else:
+        flag = "🟢 Clean"
         recent_sbc_pct = analyses[0].get("sbc_pct_of_revenue")
         if recent_sbc_pct is not None:
             if recent_sbc_pct > 15:
@@ -103,6 +109,7 @@ def get_sbc_analysis(ticker: str) -> dict:
     }
 
 
+@handle_api_errors("EarningsQuality get_gaap_vs_nongaap_gap")
 def get_gaap_vs_nongaap_gap(ticker: str) -> dict:
     """
     Estimate the GAAP vs non-GAAP earnings gap.
@@ -158,6 +165,7 @@ def get_gaap_vs_nongaap_gap(ticker: str) -> dict:
     }
 
 
+@handle_api_errors("EarningsQuality get_accruals_analysis")
 def get_accruals_analysis(ticker: str) -> dict:
     """
     Compute earnings quality metrics: accruals ratio and cash conversion.
@@ -248,6 +256,7 @@ def get_accruals_analysis(ticker: str) -> dict:
     }
 
 
+@handle_api_errors("EarningsQuality get_deferred_revenue_trend")
 def get_deferred_revenue_trend(ticker: str) -> dict:
     """
     Fetch deferred revenue trend — a quality indicator for subscription/SaaS businesses.
@@ -295,6 +304,7 @@ def get_deferred_revenue_trend(ticker: str) -> dict:
     }
 
 
+@handle_api_errors("EarningsQuality get_goodwill_analysis")
 def get_goodwill_analysis(ticker: str) -> dict:
     """
     Analyze goodwill as a proportion of total assets — impairment risk indicator.
@@ -363,6 +373,7 @@ def get_goodwill_analysis(ticker: str) -> dict:
     }
 
 
+@handle_api_errors("EarningsQuality get_debt_analysis")
 def get_debt_analysis(ticker: str) -> dict:
     """
     Fetch debt structure data for capital structure analysis.

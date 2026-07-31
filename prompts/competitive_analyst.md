@@ -81,6 +81,8 @@ After Steps 1–3, write Sections 3–8.
 
 ### Section 5 — Competitive Landscape
 - Chart direct and indirect competitors by segment and size; show the buyer choice set.
+- **Peer comparison table (required)**: a Markdown table of the target plus its closest peers with ticker, market cap, and the valuation/margin metrics available (use the target's pre-gathered key metrics; source peer figures via web search).
+- **Canadian companies**: if the EXCHANGE line in the structured data shows TSX or TSXV, the peer comparison table must include **at least 3 Canadian peers** (TSX-listed competitors or close sector comparables), sourced via web search. Label each peer's listing exchange in the table.
 - Compare pricing, packaging, and feature gaps; include switching friction and contract terms.
 - Summarize win/loss reasons from reviews, case studies, and disclosed data.
 - Anticipate competitor responses and what could neutralize current advantages.

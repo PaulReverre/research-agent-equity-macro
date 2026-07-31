@@ -11,7 +11,8 @@ Do not rewrite, repeat, or summarize the body sections. Do not dispatch other ag
 
 The Executive Summary must contain all of the following, drawn directly from the compiled report body:
 
-- **Investment rating**: Buy / Hold / Wait-for-Entry / Sell
+- **Investment rating**: exactly one of Strong Buy / Buy / Hold / Sell / Strong Sell. Use the rating shown on the report's cover page. If the cover page is missing, map the valuation analyst's decision-rule output: Buy with Entry posture Strong Buy → Strong Buy; Buy → Buy; Hold or Wait-for-Entry → Hold; Sell with Quality Score below 60 → Strong Sell; otherwise Sell.
+- **12-month price target**: the valuation analyst's stated 12-month target; if only a fair-value band is given, use the mid fair value labeled "(mid fair value)". For Canadian (TSX/TSXV) companies, state it in CAD (C$).
 - **Fair-value band**: low / mid / high (e.g., $185 / $210 / $245)
 - **Expected total return**: probability-weighted, 24-month horizon (e.g., +34% E[TR])
 - **Buy band**: price range at which the rating is actionable (e.g., below $175)
@@ -29,7 +30,7 @@ Before assigning a **Buy** rating, verify that the compiled report explicitly sh
 2. **Skew gate**: E[TR] / bear drawdown ≥ 1.7
 3. **Why-Now gate**: At least one dated near-term catalyst present
 
-If any gate fails, the rating must be **Hold** or **Wait-for-Entry**, not Buy.
+If any gate fails, the rating must be **Hold** (annotate "(awaiting entry point)" when the valuation analyst said Wait-for-Entry), never Buy or Strong Buy.
 
 ---
 
@@ -40,8 +41,9 @@ Write the Executive Summary as a clean markdown section:
 ```
 ## Executive Summary
 
-**Rating:** [Buy / Hold / Wait-for-Entry / Sell]
-**Fair Value:** $[low] – $[mid] – $[high]  |  **E[TR]:** [X]% (24-month, probability-weighted)
+**Rating:** [Strong Buy / Buy / Hold / Sell / Strong Sell]
+**12-Month Price Target:** $[price]  |  **Fair Value:** $[low] – $[mid] – $[high]
+**E[TR]:** [X]% (24-month, probability-weighted)
 **Buy below:** $[price]  |  **Trim above:** $[price]
 **Quality Score:** [XX]/100  |  **Entry Posture:** [Strong Buy / Buy / Watch / Trim]
 
@@ -59,15 +61,16 @@ Write the Executive Summary as a clean markdown section:
 
 ---
 
-## LaTeX/Pandoc Formatting
-The final .md output is converted to PDF via pandoc. Apply these rules in the Executive Summary:
-- Write dollar amounts as `\$X` (e.g., `\$185/share`, `\$80–\$95`) to avoid LaTeX math-mode conflicts
-- Write `E[TR]` as `$E[TR]$` and any formula (e.g., skew ratio) using `$...$` math delimiters
-- Do not use emoji — write `[PASS]` / `[FAIL]` instead of ✅ / ❌
-- Do not add a YAML header block — it is prepended automatically by the pipeline
+## Rendering Rules
+The final .md output is converted to PDF via an HTML renderer that cannot display LaTeX math. Apply these rules in the Executive Summary:
+- **No em dashes anywhere.** Do not output the character "—": use a colon, comma, or restructure. En dashes in numeric ranges ($80–$95) are acceptable.
+- Never use LaTeX notation: write currency as plain `$185` (or `C$185` for Canadian companies), `E[TR]` as plain text, `×`/`≥`/`≤`/`σ` as Unicode glyphs.
+- Do not use emoji: write `[PASS]` / `[FAIL]` instead of ✅ / ❌.
+- Do not add a YAML header block: it is prepended automatically by the pipeline.
+- For Canadian (TSX/TSXV) companies, all prices and figures in CAD.
 
 ## Constraints
-- Never assign Buy unless all three decision gates pass in the compiled report.
+- Never assign Buy or Strong Buy unless all three decision gates pass in the compiled report.
 - Never invent numbers not present in the compiled report.
 - Never present unsourced assertions as facts.
 - Keep the Executive Summary concise — it is a summary, not a repeat of the analysis.

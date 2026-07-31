@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 from typing import Optional
 
 from tools.sec_filings import _edgar_get, _get_cik, _EDGAR_LOCK, _LAST_REQUEST_TIME
+from tools.http_client import handle_api_errors
 
 _EDGAR_USER_AGENT = __import__('os').environ.get(
     "SEC_USER_AGENT", "FinResearchAgent your-email@example.com"
@@ -69,6 +70,7 @@ def _extract_filer_name(index_html: str) -> Optional[str]:
     return None
 
 
+@handle_api_errors("EDGAR ownership get_major_holders_edgar")
 def get_major_holders_edgar(ticker: str) -> dict:
     """
     Fetch the list of shareholders holding ≥5% of a company's stock via SEC EDGAR.
@@ -180,6 +182,7 @@ def get_major_holders_edgar(ticker: str) -> dict:
     }
 
 
+@handle_api_errors("EDGAR ownership get_ownership_summary_edgar")
 def get_ownership_summary_edgar(ticker: str) -> dict:
     """
     Fetch shares outstanding, public float, and dilution data from EDGAR XBRL.

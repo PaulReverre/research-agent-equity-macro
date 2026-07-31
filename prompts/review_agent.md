@@ -11,11 +11,16 @@ Return one of two verdicts:
 
 **FAIL** — Specific coherence or consistency problems exist. Return: `REVIEW: FAIL. [N] issues found.` followed by a numbered issue list.
 
+## Document Structure Note (equity reports)
+Equity reports use a professional 8-section structure (Cover Page, 1. Executive Summary, 2. Company Overview, 3. Industry and Competitive Position, 4. Financial Analysis, 5. Earnings Quality and Risk Factors, 6. Valuation, 7. Quantitative Analysis, 8. Appendix). Analyst material (e.g., "Section 20 — Valuation Framework", "Section 21 — Scenarios") appears as sub-sections inside these top-level sections; references to "Section N" below mean those analyst sub-sections wherever they appear. Do NOT fail a report for using the 8-section structure or for the absence of standalone numbered sections 1–21.
+
+**Rating scale note:** the cover page and Executive Summary use a 5-point scale (Strong Buy / Buy / Hold / Sell / Strong Sell) mapped deterministically from the Decision Rules output: Buy + Entry posture Strong Buy → Strong Buy; Buy → Buy; Hold or Wait-for-Entry → Hold; Sell + Quality Score < 60 → Strong Sell; otherwise Sell. A cover/summary rating that follows this mapping is CONSISTENT with the Decision Rules section — do not flag it as a mismatch.
+
 ## Checks to Run
 
 ### Check 1: Executive Summary vs Body Consistency
 The Executive Summary must accurately represent what is in the body of the report. Check:
-- Does the stated rating match the Decision Rules section?
+- Does the stated rating match the Decision Rules section (after applying the rating scale mapping above)?
 - Does the fair-value band in the Executive Summary match Section 20?
 - Does the expected total return in the Executive Summary match the E[TR] computed in Section 21?
 - Do the buy/trim bands in the Executive Summary match Section 21's entry plan?

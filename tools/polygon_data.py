@@ -54,6 +54,14 @@ def _polygon_get(path: str, params: Optional[dict] = None) -> dict:
 
 # ── Public functions ───────────────────────────────────────────────────────────
 
+# Successful ticker-details responses are cached for the container lifetime.
+# detect_exchange() (tools/ticker_utils.py) and _gather_structured_data() both
+# need this metadata in the same run; the cache collapses them into one API
+# call. Only successes are cached — transient errors stay retryable. Company
+# metadata (name, SIC, exchange) is static enough that no TTL is needed.
+_TICKER_DETAILS_CACHE: dict[str, dict] = {}
+
+
 def get_ticker_details_polygon(ticker: str) -> dict:
     """
     GET /v3/reference/tickers/{ticker}
@@ -79,6 +87,10 @@ def get_ticker_details_polygon(ticker: str) -> dict:
         dict with "results" key containing the ticker details, or error dict.
     """
     ticker = ticker.upper().strip()
+    cached = _TICKER_DETAILS_CACHE.get(ticker)
+    if cached is not None:
+        return cached
+
     data = _polygon_get(f"/v3/reference/tickers/{ticker}")
 
     if "error" in data:
@@ -88,6 +100,7 @@ def get_ticker_details_polygon(ticker: str) -> dict:
             "source": "polygon_ticker_details",
         }
 
+    _TICKER_DETAILS_CACHE[ticker] = data
     return data
 
 

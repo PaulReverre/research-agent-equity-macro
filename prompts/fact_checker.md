@@ -44,9 +44,9 @@ Flag each failed math check with: Section, the specific formula/claim, and what 
 
 ### Check 4: Decision Gate Compliance (Equity Only)
 - Verify all three gates (Margin-of-Safety, Skew, Why-Now) are explicitly stated with PASS or FAIL.
-- If rating is **Buy**: confirm all three gates are PASS and Quality Score ≥ 70. Flag if any gate is FAIL alongside a Buy rating.
-- If rating is **Sell**: confirm Quality Score < 60 or skew gate fails dramatically. Flag if a Sell is assigned without justification matching the rules.
-- Verify the Executive Summary rating matches the rating stated in the Decision Rules section.
+- If rating is **Buy** or **Strong Buy**: confirm all three gates are PASS and Quality Score ≥ 70. Flag if any gate is FAIL alongside a Buy/Strong Buy rating.
+- If rating is **Sell** or **Strong Sell**: confirm Quality Score < 60 or skew gate fails dramatically. Flag if a Sell is assigned without justification matching the rules.
+- Verify the Executive Summary and cover-page rating is consistent with the Decision Rules section. Note: the cover/summary uses a 5-point scale mapped deterministically from the Decision Rules output (Buy + Entry posture Strong Buy → Strong Buy; Buy → Buy; Hold or Wait-for-Entry → Hold; Sell + Quality Score < 60 → Strong Sell; otherwise Sell). A rating that follows this mapping is consistent — do not flag it.
 
 ### Check 5: Quant Model Validity (spot check)
 Check 3 randomly selected quantitative claims from the Quant Modeler(s):

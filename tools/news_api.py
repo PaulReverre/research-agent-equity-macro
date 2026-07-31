@@ -23,6 +23,9 @@ _FINANCIAL_DOMAINS = (
     "seekingalpha.com,thestreet.com,investing.com"
 )
 
+# Canadian financial outlets — appended for TSX/TSXV-listed companies
+_CANADIAN_DOMAINS = "theglobeandmail.com,financialpost.com,bnnbloomberg.ca"
+
 # Load key at module level — required=False so the pipeline continues if not set
 _NEWS_API_KEY = get_api_key("NEWS_API_KEY", "news-api-key", required=False)
 
@@ -44,6 +47,7 @@ def get_company_news_newsapi(
     company_name: str,
     ticker: str,
     days_back: int = 30,
+    include_canadian_outlets: bool = False,
 ) -> dict:
     """
     Fetch recent news articles about a company from NewsAPI.
@@ -55,6 +59,8 @@ def get_company_news_newsapi(
         company_name: Full legal company name (e.g., "Apple Inc.")
         ticker:       Stock ticker (e.g., "AAPL") — used as fallback search term
         days_back:    How many days of articles to retrieve (default 30)
+        include_canadian_outlets: Add Globe and Mail, Financial Post, and
+                      BNN Bloomberg to the domain filter (TSX/TSXV companies)
 
     Returns:
         Dictionary with article list and metadata, or error dict on failure.
@@ -74,6 +80,10 @@ def get_company_news_newsapi(
     # Use exact phrase for company name; add ticker as fallback term
     query = f'"{company_name}" OR "{ticker}" earnings OR revenue OR guidance OR analyst'
 
+    domains = _FINANCIAL_DOMAINS
+    if include_canadian_outlets:
+        domains = f"{_FINANCIAL_DOMAINS},{_CANADIAN_DOMAINS}"
+
     data = _news_api_get(
         "everything",
         {
@@ -82,7 +92,7 @@ def get_company_news_newsapi(
             "sortBy": "publishedAt",
             "pageSize": 15,
             "from": from_date,
-            "domains": _FINANCIAL_DOMAINS,
+            "domains": domains,
         },
     )
 

@@ -7,6 +7,14 @@ config.yaml
 # Contains real financial data from API calls — not for public repos.
 test_output/
 
+# ── Generated reports ──────────────────────────────────────
+# Pipeline output containing real financial data — regenerate, don't commit.
+equity_*_*.md
+macro_*_*.md
+
+# ── Scratch tests ──────────────────────────────────────────
+test_schema_fix.py
+
 # ── macOS ──────────────────────────────────────────────────
 .DS_Store
 

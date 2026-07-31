@@ -102,6 +102,10 @@ def search_web(query: str, num_results: int = 10) -> dict:
             time.sleep(wait_gap)
         _LAST_SEARCH_TIME = time.time()
 
+    # TODO(error-handling, LOW): _get_client() raises EnvironmentError when
+    # GOOGLE_CLOUD_PROJECT is unset — outside the try/except below, so a
+    # misconfigured deployment makes this agent tool raise instead of returning
+    # the error-dict shape every other tool uses. Wrap or move inside the loop.
     client = _get_client()
     last_error = None
     query_preview = query[:70] + "..." if len(query) > 70 else query

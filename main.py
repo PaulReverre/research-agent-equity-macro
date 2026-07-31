@@ -138,6 +138,10 @@ def _update_status(run_id: str, stage: str, pct: int, extra: dict | None = None)
 from agents.team import (
     research_orchestrator,
     data_harvester,
+    # TODO(dead-code, LOW): fundamental_analyst is the legacy monolithic agent —
+    # imported here and defined in team.py but never invoked (replaced by the
+    # _market/_financials split). Remove the import, the team.py definition,
+    # and _FUNDAMENTAL_ANALYST_TIMEOUT together in a cleanup pass.
     fundamental_analyst,
     fundamental_analyst_market,
     fundamental_analyst_financials,
@@ -306,6 +310,11 @@ def _validate_secrets_at_startup() -> None:
         logger.warning("[STARTUP] %d key(s) missing — some features may degrade.", len(missing))
     else:
         logger.info("[STARTUP] All API keys present.")
+    logger.info(
+        "[STARTUP] Canadian data sources (Bank of Canada Valet, Statistics Canada WDS, "
+        "SEDAR+ via EDGAR 40-F/20-F) are free and keyless — always available for "
+        "TSX/TSXV tickers."
+    )
 
 
 # Run once at import time (executes when Cloud Run starts the container)
@@ -650,11 +659,18 @@ async def _run_agent(agent, message: str, label: str, run_id: str,
 async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
     """
     Directly call all structured data APIs in parallel and return a tuple of:
-      (structured_text: str, company_name: str)
+      (structured_text: str, company_name: str, exch_info: dict)
 
     structured_text is a formatted text block ready to pass to LLM agents.
     company_name is the full legal name (e.g., "Apple Inc.") extracted from
     Polygon or Finnhub — used by agents for web searches instead of the ticker.
+    exch_info is the detect_exchange() result (exchange, is_canadian, per-API
+    ticker formats) — used by the pipeline to label sources and slice sections.
+
+    Canadian tickers (TSX/TSXV): Finnhub/FMP use ".TO"/".V" formats, Alpha
+    Vantage uses ".TRT"/".TRV", Polygon is skipped (US-only), SEC EDGAR XBRL
+    facts are replaced by SEDAR+/EDGAR-40F filings plus Bank of Canada and
+    Statistics Canada macro snapshots. See api_coverage_canada.md.
 
     Data sources (all REST-based, Cloud Run compatible):
       Group 1a — Finnhub:        price, historical OHLCV, financials, key metrics,
@@ -674,6 +690,7 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
     Analyst ratings: fetched from Finnhub; if unavailable, agents use web search.
     """
     import json as _json
+    from functools import partial
     from tools.finnhub_data import (
         get_quote_finnhub, get_historical_prices_finnhub, get_financials_finnhub,
         get_key_metrics_finnhub, get_earnings_finnhub, get_analyst_ratings_finnhub,
@@ -690,10 +707,30 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
     from tools.polygon_data import (
         get_ticker_details_polygon, get_historical_ohlcv_polygon, get_recent_news_polygon,
     )
+    from tools.ticker_utils import detect_exchange
+    from tools.sedar_data import get_sedar_recent_filings
+    from tools.boc_data import get_boc_macro_snapshot
+    from tools.statcan_data import get_statcan_macro_snapshot
 
     loop = asyncio.get_running_loop()
     _sd_t0 = datetime.datetime.utcnow()
     _update_status(run_id, "Step 1 — Gathering market data from 18+ APIs…", 5)
+
+    # ── Exchange detection: route US vs Canadian (TSX/TSXV) tickers ────────────
+    # detect_exchange() may call Polygon/Finnhub to resolve plain tickers, so it
+    # runs in the executor like every other blocking API call.
+    exch_info = await loop.run_in_executor(_DATA_EXECUTOR, detect_exchange, ticker)
+    is_canadian = exch_info.get("is_canadian", False)
+    if is_canadian:
+        logger.info("[%s] Canadian ticker detected — using TSX data sources "
+                    "(exchange=%s, finnhub=%s, fmp=%s, av=%s; Polygon/EDGAR-us-gaap skipped)",
+                    run_id, exch_info["exchange"], exch_info["finnhub_ticker"],
+                    exch_info["fmp_ticker"], exch_info["av_ticker"])
+    fh_ticker  = exch_info.get("finnhub_ticker", ticker)
+    fmp_ticker = exch_info.get("fmp_ticker", ticker)
+    av_ticker  = exch_info.get("av_ticker", ticker)
+    pg_ticker  = exch_info.get("polygon_ticker", ticker)
+
     logger.info("[%s] STEP 1a: Gathering structured data (18+ APIs in parallel — Finnhub, FMP, AV, Polygon, EDGAR)...", run_id)
 
     # ── Groups 1a–1d: Launch all parallel API groups at once ──────────────────
@@ -710,12 +747,12 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
         "analyst_ratings_finnhub",
     ]
     finnhub_coros = [
-        loop.run_in_executor(_DATA_EXECUTOR, get_quote_finnhub,             ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_historical_prices_finnhub, ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_financials_finnhub,        ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_key_metrics_finnhub,       ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_earnings_finnhub,          ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_analyst_ratings_finnhub,   ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_quote_finnhub,             fh_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_historical_prices_finnhub, fh_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_financials_finnhub,        fh_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_key_metrics_finnhub,       fh_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_earnings_finnhub,          fh_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_analyst_ratings_finnhub,   fh_ticker),
     ]
 
     # ── Group 1b: FMP (deep financials + valuation metrics) ───────────────────
@@ -727,11 +764,11 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
         "analyst_estimates_fmp",
     ]
     fmp_coros = [
-        loop.run_in_executor(_DATA_EXECUTOR, get_income_statement_fmp,   ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_balance_sheet_fmp,      ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_cash_flow_fmp,          ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_key_metrics_fmp,        ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_analyst_estimates_fmp,  ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_income_statement_fmp,   fmp_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_balance_sheet_fmp,      fmp_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_cash_flow_fmp,          fmp_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_key_metrics_fmp,        fmp_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_analyst_estimates_fmp,  fmp_ticker),
     ]
 
     # ── Group 1c: Alpha Vantage (supplement / cross-check) ────────────────────
@@ -742,10 +779,10 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
         "eps_av",
     ]
     av_coros = [
-        loop.run_in_executor(_DATA_EXECUTOR, get_current_price_alpha,      ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_company_overview_alpha,   ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_income_statement_alpha,   ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_earnings_per_share_alpha, ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_current_price_alpha,      av_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_company_overview_alpha,   av_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_income_statement_alpha,   av_ticker),
+        loop.run_in_executor(_DATA_EXECUTOR, get_earnings_per_share_alpha, av_ticker),
     ]
 
     # ── Group 1d: Polygon.io (ticker details + sector fix + news) ─────────────
@@ -756,11 +793,17 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
         "historical_ohlcv_polygon",
         "recent_news_polygon",
     ]
-    polygon_coros = [
-        loop.run_in_executor(_DATA_EXECUTOR, get_ticker_details_polygon,   ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_historical_ohlcv_polygon, ticker),
-        loop.run_in_executor(_DATA_EXECUTOR, get_recent_news_polygon,      ticker),
-    ]
+    if pg_ticker:
+        polygon_coros = [
+            loop.run_in_executor(_DATA_EXECUTOR, get_ticker_details_polygon,   pg_ticker),
+            loop.run_in_executor(_DATA_EXECUTOR, get_historical_ohlcv_polygon, pg_ticker),
+            loop.run_in_executor(_DATA_EXECUTOR, get_recent_news_polygon,      pg_ticker),
+        ]
+    else:
+        # Polygon covers US exchanges only. Querying the bare Canadian ticker
+        # would silently return the US listing of a DIFFERENT company in
+        # collision cases (e.g., CNR = Core Natural Resources, not CN Rail).
+        polygon_coros = []
 
     # Launch all parallel groups simultaneously
     all_results = await asyncio.gather(
@@ -775,31 +818,59 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
             logger.warning("[%s] Data gather exception in %s: %s", run_id, _lbl, _res)
 
     # Unpack results by group
-    n_fh, n_fmp, n_av, n_pg = len(finnhub_labels), len(fmp_labels), len(av_labels), len(polygon_labels)
+    n_fh, n_fmp, n_av = len(finnhub_labels), len(fmp_labels), len(av_labels)
     finnhub_results = all_results[:n_fh]
     fmp_results     = all_results[n_fh:n_fh + n_fmp]
     av_results      = all_results[n_fh + n_fmp:n_fh + n_fmp + n_av]
     polygon_results = all_results[n_fh + n_fmp + n_av:]
+    if not polygon_coros:
+        # Canadian ticker — Polygon skipped; emit explicit per-section notes so
+        # analysts see the gap instead of silently missing sections.
+        _pg_skip = {
+            "error": "Polygon.io covers US exchanges only — skipped for "
+                     f"{exch_info.get('exchange', 'Canadian')} ticker {ticker}",
+            "source": "polygon",
+        }
+        polygon_results = [_pg_skip] * len(polygon_labels)
 
-    # ── Group 2: Parallel — SEC EDGAR (thread-safe rate limiter in sec_filings.py) ─
+    # ── Group 2: Parallel — SEC EDGAR (US) or SEDAR+/BoC/StatCan (Canadian) ────
     # The _EDGAR_LOCK in sec_filings.py ensures the 0.11s inter-request delay is
     # respected even when calls run from multiple threads simultaneously.
-    sec_calls = [
-        ("sec_recent_filings",       lambda: get_recent_filings(ticker)),
-        ("sec_sbc",                  lambda: get_specific_fact(ticker, "ShareBasedCompensation")),
-        ("sec_revenue",              lambda: get_specific_fact(ticker, "Revenues")),
-        ("sec_net_income",           lambda: get_specific_fact(ticker, "NetIncomeLoss")),
-        ("sec_long_term_debt",       lambda: get_specific_fact(ticker, "LongTermDebt")),
-        ("sec_insider_transactions", lambda: get_insider_transactions(ticker)),
-    ]
+    if is_canadian:
+        # SEDAR+ replaces SEC EDGAR for Canadian issuers. The us-gaap XBRL
+        # concept lookups (SBC/revenue/net income/LT debt) and Form 4 insider
+        # transactions are skipped: foreign private issuers report under IFRS
+        # and are exempt from Section 16, so those EDGAR endpoints 404.
+        # BoC + StatCan macro snapshots join the same parallel batch.
+        sec_calls = [
+            ("sedar_recent_filings", lambda: get_sedar_recent_filings(ticker)),
+            ("boc_snapshot",         get_boc_macro_snapshot),
+            ("statcan_snapshot",     get_statcan_macro_snapshot),
+        ]
+    else:
+        sec_calls = [
+            ("sec_recent_filings",       lambda: get_recent_filings(ticker)),
+            ("sec_sbc",                  lambda: get_specific_fact(ticker, "ShareBasedCompensation")),
+            ("sec_revenue",              lambda: get_specific_fact(ticker, "Revenues")),
+            ("sec_net_income",           lambda: get_specific_fact(ticker, "NetIncomeLoss")),
+            ("sec_long_term_debt",       lambda: get_specific_fact(ticker, "LongTermDebt")),
+            ("sec_insider_transactions", lambda: get_insider_transactions(ticker)),
+        ]
+
+    # Per-call timeout: 20s for single EDGAR requests; the Canadian snapshot
+    # tools (BoC = 2 HTTP calls, StatCan = 3 HTTP calls, each with a 10s
+    # socket timeout) run their sub-fetches sequentially and need headroom.
+    _filings_call_timeout = 40 if is_canadian else 20
 
     async def _sec_call(sec_label: str, fn) -> tuple:
         try:
             result = await asyncio.wait_for(
-                loop.run_in_executor(_DATA_EXECUTOR, fn), timeout=20
+                loop.run_in_executor(_DATA_EXECUTOR, fn),
+                timeout=_filings_call_timeout,
             )
         except asyncio.TimeoutError:
-            result = {"error": "timeout after 20s — SEC EDGAR did not respond in time"}
+            result = {"error": f"timeout after {_filings_call_timeout}s — "
+                               f"{sec_label} source did not respond in time"}
         except Exception as e:
             result = {"error": str(e)}
         return sec_label, result
@@ -841,9 +912,15 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
     group3_labels = ["company_news_newsapi", "figi_mapping_openfigi"]
     group3_results = await asyncio.gather(
         loop.run_in_executor(
-            _DATA_EXECUTOR, get_company_news_newsapi, company_name, ticker
+            _DATA_EXECUTOR,
+            partial(get_company_news_newsapi, company_name, ticker,
+                    include_canadian_outlets=is_canadian),
         ),
-        loop.run_in_executor(_DATA_EXECUTOR, get_figi_mapping, ticker),
+        loop.run_in_executor(
+            _DATA_EXECUTOR,
+            partial(get_figi_mapping, exch_info.get("base_ticker", ticker),
+                    exch_info.get("openfigi_exch_code", "US")),
+        ),
         return_exceptions=True,
     )
 
@@ -861,6 +938,9 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
 
     lines = [
         f"# PRE-GATHERED STRUCTURED DATA FOR: {ticker.upper()}",
+        f"# EXCHANGE: {exch_info.get('exchange', 'UNKNOWN')}"
+        + ("  (Canadian listing — financials are reported in CAD unless noted)"
+           if is_canadian else ""),
         f"# COMPANY NAME: {company_name}  ← AGENTS: USE THIS FOR WEB SEARCHES, NOT THE TICKER",
         f"# SECTOR / INDUSTRY: {sector_info}",
         f"# Fetched directly by Python from APIs — DO NOT re-call these data sources.",
@@ -881,7 +961,7 @@ async def _gather_structured_data(ticker: str, run_id: str) -> tuple:
 
     structured_text = "\n".join(lines)
     logger.info("[%s] Structured data gathered (%d chars)", run_id, len(structured_text))
-    return structured_text, company_name
+    return structured_text, company_name, exch_info
 
 
 def _strip_fred_observations(series_dict: dict) -> dict:
@@ -1050,11 +1130,14 @@ _ANALYST_SECTIONS: dict[str, list[str]] = {
         "income_statement_fmp", "balance_sheet_fmp", "cash_flow_fmp", "key_metrics_fmp",
         # income_statement_av removed — redundant with income_statement_fmp (FMP is more detailed)
         "sec_revenue", "sec_net_income", "sec_long_term_debt", "sec_sbc",
+        # Canadian tickers only — sections absent for US runs are silently skipped
+        # by _slice_structured_data(), so listing both sec_* and Canadian keys is safe.
+        "sedar_recent_filings", "boc_snapshot", "statcan_snapshot",
     ],
     "competitive-analyst": [
         "ticker_details_polygon", "recent_news_polygon",
         "company_overview_av", "analyst_ratings_finnhub",
-        "sec_recent_filings", "company_news_newsapi",
+        "sec_recent_filings", "sedar_recent_filings", "company_news_newsapi",
         # Key metrics added — lets agent compare target company multiples without searching
         "key_metrics_finnhub", "key_metrics_fmp",
     ],
@@ -1062,6 +1145,7 @@ _ANALYST_SECTIONS: dict[str, list[str]] = {
         "key_metrics_finnhub", "financials_finnhub",
         "balance_sheet_fmp", "key_metrics_fmp",
         "sec_recent_filings", "sec_insider_transactions",
+        "sedar_recent_filings", "boc_snapshot", "statcan_snapshot",
         "recent_news_polygon", "company_news_newsapi",
     ],
     "valuation-analyst": [
@@ -1212,6 +1296,11 @@ def _make_analyst_context(
 ) -> str:
     """Build a per-agent context string with only the relevant structured-data sections."""
     sections = _ANALYST_SECTIONS.get(agent_key, [])
+    # TODO(token-efficiency, LOW): an agent_key missing from _ANALYST_SECTIONS
+    # silently receives the FULL structured_data blob (100KB+ for large caps).
+    # All current keys are covered; if a new analyst is added without a section
+    # list, prefer failing loudly (or an explicit minimal default) over the
+    # full-blob fallback.
     sliced = _slice_structured_data(structured_data, sections) if sections else structured_data
     return (
         f"EQUITY ANALYSIS REQUEST\n"
@@ -1255,7 +1344,7 @@ async def _run_equity_pipeline(topic: str, run_id: str,
     # Top-level 120s timeout ensures the pipeline never stalls here.
     _sd_start = datetime.datetime.utcnow()
     try:
-        structured_data, company_name = await asyncio.wait_for(
+        structured_data, company_name, exch_info = await asyncio.wait_for(
             _gather_structured_data(topic, run_id), timeout=120
         )
         if run_stats is not None:
@@ -1270,6 +1359,7 @@ async def _run_equity_pipeline(topic: str, run_id: str,
             f"All agents should use web_search to source financial data for this run.]\n"
         )
         company_name = topic  # fallback: use ticker
+        exch_info = {"exchange": "UNKNOWN-US", "is_canadian": False}
         if run_stats is not None:
             run_stats.structured_data_duration_s = 120.0
             run_stats.structured_data_status = "timeout"
@@ -1280,21 +1370,43 @@ async def _run_equity_pipeline(topic: str, run_id: str,
     # Passing the full structured_data causes 0 output tokens and an error.
     # This compact description is sufficient: it tells agents what's available
     # so they can identify gaps and avoid re-calling APIs that already ran.
-    _harvester_sources_summary = (
-        "Pre-gathered structured data sources (DO NOT re-call any of these APIs):\n"
-        "  • Finnhub:       current quote, 2yr weekly OHLCV, financials, key metrics, "
-        "earnings history, analyst ratings\n"
-        "  • FMP:           income statement (5yr), balance sheet (5yr), cash flow (5yr), "
-        "key metrics, analyst estimates\n"
-        "  • Alpha Vantage: current price, company overview, income statement, EPS\n"
-        "  • Polygon:       ticker details (name/sector/SIC), historical OHLCV, recent news\n"
-        "  • SEC EDGAR:     recent filings, SBC, revenues, net income, LT debt, "
-        "insider transactions\n"
-        "  • NewsAPI:       recent news articles from WSJ, FT, Bloomberg, Reuters, Barron's "
-        "(last 30 days — premium financial outlets only)\n"
-        "  • OpenFIGI:      FIGI instrument mapping — security type, exchange, market sector\n"
-        "Total: ~22 pre-gathered structured data sources available to all analysts."
-    )
+    _is_canadian_run = exch_info.get("is_canadian", False)
+    if _is_canadian_run:
+        _harvester_sources_summary = (
+            "Pre-gathered structured data sources (DO NOT re-call any of these APIs):\n"
+            f"  • This is a CANADIAN ({exch_info.get('exchange', 'TSX')}-listed) company — "
+            "financials are in CAD unless noted.\n"
+            "  • Finnhub:       current quote, 2yr weekly OHLCV, financials, key metrics, "
+            "earnings history, analyst ratings (.TO/.V symbol — coverage may be partial)\n"
+            "  • FMP:           income statement, balance sheet, cash flow, "
+            "key metrics, analyst estimates (.TO/.V symbol — coverage may be partial)\n"
+            "  • Alpha Vantage: current price, company overview, income statement, EPS\n"
+            "  • Polygon:       SKIPPED — does not cover TSX/TSXV listings\n"
+            "  • SEDAR+/EDGAR:  recent Canadian regulatory filings — 40-F/20-F/6-K from "
+            "SEC EDGAR for cross-listed issuers, or a SEDAR+ search pointer\n"
+            "  • Bank of Canada: policy (overnight) rate + CAD/USD, CAD/EUR, CAD/GBP FX rates\n"
+            "  • StatCan:       Canadian CPI, unemployment rate, quarterly GDP\n"
+            "  • NewsAPI:       recent news from premium financial outlets including "
+            "The Globe and Mail, Financial Post, BNN Bloomberg (last 30 days)\n"
+            "  • OpenFIGI:      FIGI instrument mapping — security type, exchange, market sector\n"
+            "Total: ~20 pre-gathered structured data sources available to all analysts."
+        )
+    else:
+        _harvester_sources_summary = (
+            "Pre-gathered structured data sources (DO NOT re-call any of these APIs):\n"
+            "  • Finnhub:       current quote, 2yr weekly OHLCV, financials, key metrics, "
+            "earnings history, analyst ratings\n"
+            "  • FMP:           income statement (5yr), balance sheet (5yr), cash flow (5yr), "
+            "key metrics, analyst estimates\n"
+            "  • Alpha Vantage: current price, company overview, income statement, EPS\n"
+            "  • Polygon:       ticker details (name/sector/SIC), historical OHLCV, recent news\n"
+            "  • SEC EDGAR:     recent filings, SBC, revenues, net income, LT debt, "
+            "insider transactions\n"
+            "  • NewsAPI:       recent news articles from WSJ, FT, Bloomberg, Reuters, Barron's "
+            "(last 30 days — premium financial outlets only)\n"
+            "  • OpenFIGI:      FIGI instrument mapping — security type, exchange, market sector\n"
+            "Total: ~22 pre-gathered structured data sources available to all analysts."
+        )
 
     # ── Step 1b: Context Processor — only runs if user provided context ──────────
     # Runs FIRST (before Data Harvester) so its Data Harvester Guidance section
@@ -1500,7 +1612,7 @@ async def _run_equity_pipeline(topic: str, run_id: str,
             f"placeholder outputs (timeout/rate-limit/error). This report is significantly "
             f"incomplete. Check the debug report for details.\n\n"
         )
-        logger.warning("[%s] %d/6 analysts returned placeholders", run_id, _placeholder_count)
+        logger.warning("[%s] %d/8 analysts returned placeholders", run_id, _placeholder_count)
 
     # ── Step 3: Quant Modeler ──────────────────────────────────────────────────
     # IMPORTANT: Do NOT pass the full structured_data here.
@@ -1568,15 +1680,29 @@ async def _run_equity_pipeline(topic: str, run_id: str,
     # PIPELINE GATE: only reached after all 6 analysts AND quant modeler have completed.
     # Sanitise any error/timeout placeholders before passing to the compiler.
     # Raw placeholders cause the compiler to return 0 output tokens (model refusal).
-    _update_status(run_id, "Step 4 — Compiling 21-section report…", 75)
-    logger.info("[%s] STEP 4: Report Compiler (assembling 21-section memo)...", run_id)
+    _update_status(run_id, "Step 4 — Compiling professional research report…", 75)
+    logger.info("[%s] STEP 4: Report Compiler (assembling 8-section research report)...", run_id)
+    _exchange_label = exch_info.get("exchange", "UNKNOWN")
+    _currency_note = (
+        "LISTING: Canadian (TSX/TSXV). All financial figures in CAD (C$); state the "
+        "USD/CAD rate used where sources were in USD; note FX exposure explicitly "
+        "in the Financial Analysis section.\n"
+        if exch_info.get("is_canadian") else
+        "LISTING: US. Financial figures in USD.\n"
+    )
     compile_context = (
         f"REPORT COMPILATION REQUEST\n"
         f"Ticker / Company: {topic} ({company_name})\n"
+        f"Exchange: {_exchange_label}\n"
+        f"Report Date: {datetime.date.today().isoformat()}\n"
+        f"{_currency_note}"
         f"Run ID: {run_id}\n\n"
         + _quality_warning
-        + f"Assemble the following analyst outputs into the final 21-section equity research memo "
-        f"in the exact required output sequence. Do not add new analysis — compile only.\n\n"
+        + f"Assemble the following analyst outputs into the professional 8-section equity "
+        f"research report defined in your instructions (cover page, Executive Summary, "
+        f"Company Overview, Industry and Competitive Position, Financial Analysis, "
+        f"Earnings Quality and Risk Factors, Valuation, Quantitative Analysis, Appendix). "
+        f"Do not add new analysis — compile only.\n\n"
         f"--- FUNDAMENTAL ANALYSIS (SECTIONS 1-2: THESIS & MARKET) ---\n"
         f"{_clean_for_compiler('Fundamental Market', fundamental_market_out)}\n\n"
         f"--- FUNDAMENTAL ANALYSIS (SECTIONS 9,11,12,13: FINANCIALS) ---\n"
@@ -1754,20 +1880,41 @@ async def _run_equity_pipeline(topic: str, run_id: str,
         )
 
     # ── Assemble final report ──────────────────────────────────────────────────
-    # The report_compiler emits its own "## Executive Summary" section (it improvises
-    # one — the orchestrator writes the canonical summary above, AFTER the compile
-    # step). Strip the compiler's duplicate so the report has exactly one executive
-    # summary instead of two back-to-back. count=1 + the lookahead-to-next-H2 keep
-    # this surgical; if no match is found, `compiled` is left untouched.
-    compiled = re.sub(
-        r'\n#{2,3}[ \t]+Executive Summary\b.*?(?=\n##[ \t]|\Z)',
-        '\n',
-        compiled,
-        count=1,
+    # The compiler produces the cover page followed by "## 1. Executive Summary"
+    # (its own compiled version). The orchestrator's canonical summary (written
+    # above, AFTER compile) replaces that section IN PLACE so the cover page
+    # stays first. If the compiler emitted no Executive Summary section, fall
+    # back to prepending the orchestrator summary (legacy behavior).
+    _exec_section_pat = re.compile(
+        r'\n#{2,3}[ \t]+(?:\d+\.[ \t]*)?Executive Summary\b.*?(?=\n##[ \t]|\Z)',
         flags=re.DOTALL | re.IGNORECASE,
     )
+    # Strip the orchestrator's own "## Executive Summary" header so the numbered
+    # section header is kept exactly once.
+    _exec_body = re.sub(
+        r'^\s*#{2,3}[ \t]+(?:\d+\.[ \t]*)?Executive Summary[^\n]*\n', '',
+        exec_summary, count=1, flags=re.IGNORECASE,
+    ).strip()
+    if _exec_section_pat.search(compiled):
+        # lambda repl: exec summary text may contain backslashes — must not be
+        # interpreted as regex group references by re.sub.
+        compiled = _exec_section_pat.sub(
+            lambda m: f"\n## 1. Executive Summary\n\n{_exec_body}\n",
+            compiled, count=1,
+        )
+        final_body = compiled
+    else:
+        final_body = f"{exec_summary}\n\n---\n\n{compiled}"
+
+    # Formatting rule (professional report format): no em dashes anywhere in the
+    # document. The compiler/orchestrator prompts enforce this; this deterministic
+    # backstop catches anything that slips through, including analyst text pasted
+    # verbatim. En dashes (numeric ranges) are left untouched.
+    final_body = final_body.replace(" — ", ": ").replace("—", "-")
+
     cost_section = format_cost_summary(run_stats) if run_stats is not None else ""
-    return f"{exec_summary}\n\n---\n\n{compiled}", review_notes_text, cost_section
+    cost_section = cost_section.replace(" — ", ": ").replace("—", "-")
+    return final_body, review_notes_text, cost_section
 
 
 def _parse_mode_detector_output(raw: str) -> tuple[str, str]:
@@ -2348,10 +2495,27 @@ def _build_candlestick_block(ticker: str) -> str:
     Twelve Data is preferred (outputsize up to 5000 daily bars → full history since
     IPO, so every major drawdown is captured); Polygon (2-year free tier) is the
     fallback. Deterministic — never relies on the LLM to paste chart output.
+
+    Canadian tickers (".TO"/".V" suffix): Twelve Data is queried with the base
+    symbol plus an explicit exchange parameter, and the Polygon fallback is
+    skipped — Polygon is US-only, and a bare collision ticker (e.g. CNR) would
+    silently chart a different US company.
     """
     bars: list[dict] = []
+    _t = (ticker or "").strip().upper()
+    base_ticker, cad_exchange = _t, None
+    if _t.endswith(".TO"):
+        base_ticker, cad_exchange = _t[:-3], "TSX"
+    elif _t.endswith(".V"):
+        # TODO(canada): confirm Twelve Data's venue name for TSX Venture
+        # ("TSXV" assumed). On mismatch the call returns an error dict and the
+        # chart is simply omitted — no wrong-company risk.
+        base_ticker, cad_exchange = _t[:-2], "TSXV"
     try:
-        td = get_daily_prices_twelve(ticker, days=5000)
+        if cad_exchange:
+            td = get_daily_prices_twelve(base_ticker, days=5000, exchange=cad_exchange)
+        else:
+            td = get_daily_prices_twelve(ticker, days=5000)
         recs = td.get("records") or []
         if not td.get("error"):
             for r in recs:
@@ -2365,6 +2529,11 @@ def _build_candlestick_block(ticker: str) -> str:
                     continue
     except Exception as e:
         logger.warning("[candlestick] Twelve Data fetch failed for %s: %s", ticker, e)
+
+    if len(bars) < 30 and cad_exchange:
+        logger.warning("[candlestick] no Twelve Data bars for Canadian ticker %s — "
+                       "skipping chart (Polygon fallback is US-only)", ticker)
+        return ""
 
     if len(bars) < 30:
         try:
@@ -2393,7 +2562,7 @@ def _build_candlestick_block(ticker: str) -> str:
     dds = detect_drawdowns(dates, closes, top_n=5, min_depth=0.08)
     svg = render_candlestick_svg(
         bars,
-        title=f"{ticker.upper()} — Price Candlestick & Major Drawdowns",
+        title=f"{ticker.upper()}: Price Candlestick & Major Drawdowns",
         drawdowns=dds,
     )
     if not svg:
@@ -2475,7 +2644,8 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
         # and stripping them keeps the HTML output cleaner.
         _yaml_date = start_time.strftime("%Y-%m-%d")
         if report_type == "equity":
-            _yaml_title = f"{topic.upper()} — Equity Research Memo"
+            # No em dashes anywhere in equity reports (professional format rule)
+            _yaml_title = f"{topic.upper()} Equity Research Report"
         else:
             _yaml_title = topic.replace("-", " ").title() + " — Macro Research Report"
 
@@ -2598,7 +2768,8 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
         final_report = _yaml_header + _meta_block + _compiled + _review_notes + _cost
 
         # Candlestick + drawdown chart (equity only). Built deterministically in
-        # Python (OHLC → SVG), injected into the PDF body after the Quant Appendix —
+        # Python (OHLC → SVG), injected into the PDF body after the Quantitative
+        # Analysis section (legacy "Quant Appendix" heading as fallback) —
         # never relies on the LLM to paste it, so it can't be dropped like the
         # Unicode chart tools. Non-fatal: a data failure just omits the chart.
         _chart_block = ""
@@ -2610,8 +2781,17 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
             except Exception as _chart_err:
                 logger.warning("[%s] candlestick chart failed (non-fatal): %s",
                                run_id, _chart_err)
-        _pdf_compiled = (_inject_after_heading(_compiled, "Quant Appendix", _chart_block)
-                         if _chart_block else _compiled)
+        # The compiler titles the quant section "Quantitative Analysis" (8-section
+        # professional format). "Quant Appendix" remains as a fallback for any
+        # report compiled under the legacy structure; _inject_after_heading
+        # appends at the end when neither heading exists.
+        if _chart_block:
+            if re.search(r'(?im)^#{1,6}[ \t]+.*Quantitative Analysis', _compiled):
+                _pdf_compiled = _inject_after_heading(_compiled, "Quantitative Analysis", _chart_block)
+            else:
+                _pdf_compiled = _inject_after_heading(_compiled, "Quant Appendix", _chart_block)
+        else:
+            _pdf_compiled = _compiled
 
         # PDF: minimal YAML + compiled content + run-cost section (no meta block or
         # review notes). The token-cost table is reader-facing and requested in the
@@ -2630,36 +2810,37 @@ async def run_research_pipeline(topic: str, report_type: str, run_id: str,
             )
         gcs_uri = storage_result.get("gcs_uri", "")
 
-        # ── Save LaTeX (.tex) version alongside the Markdown ──────────────────
-        # Run in thread executor — pandoc is CPU-bound and blocks the event loop.
+        # ── Save LaTeX (.tex) + PDF versions in parallel ───────────────────────
+        # Both run in the thread executor — pandoc and weasyprint are CPU-bound
+        # and block the event loop. The two conversions are independent (LaTeX
+        # uses final_report, PDF uses _pdf_content), so they run concurrently.
+        # Signal progress so the polling UI shows "Generating PDF..." stage.
         loop = asyncio.get_event_loop()
-        latex_result = await loop.run_in_executor(
-            _DATA_EXECUTOR, lambda: save_latex_report(
-                md_content=final_report,
-                report_type=report_type,
-                identifier=identifier,
-                timestamp=storage_result["timestamp"],
-            )
+        _update_status(run_id, "Step 6 — Generating PDF report…", 95)
+        logger.info("[%s] STEP 6: Generating LaTeX + PDF in parallel (pandoc → weasyprint)...", run_id)
+
+        latex_result, pdf_result = await asyncio.gather(
+            loop.run_in_executor(
+                _DATA_EXECUTOR, lambda: save_latex_report(
+                    md_content=final_report,
+                    report_type=report_type,
+                    identifier=identifier,
+                    timestamp=storage_result["timestamp"],
+                )
+            ),
+            loop.run_in_executor(
+                _DATA_EXECUTOR, lambda: save_pdf_report(
+                    md_content=_pdf_content,
+                    report_type=report_type,
+                    identifier=identifier,
+                    timestamp=storage_result["timestamp"],
+                )
+            ),
         )
         if latex_result.get("saved"):
             logger.info("[%s] LaTeX report saved to %s", run_id, latex_result["gcs_uri"])
         else:
             logger.warning("[%s] LaTeX save failed (non-fatal): %s", run_id, latex_result.get("error"))
-
-        # ── Save PDF version ──────────────────────────────────────────────────
-        # Run in thread executor — weasyprint + pandoc are CPU/memory-bound.
-        # Signal progress so the polling UI shows "Generating PDF..." stage.
-        _update_status(run_id, "Step 6 — Generating PDF report…", 95)
-        logger.info("[%s] STEP 6: Generating PDF (pandoc → weasyprint)...", run_id)
-
-        pdf_result = await loop.run_in_executor(
-            _DATA_EXECUTOR, lambda: save_pdf_report(
-                md_content=_pdf_content,
-                report_type=report_type,
-                identifier=identifier,
-                timestamp=storage_result["timestamp"],
-            )
-        )
 
         _pdf_path     = None
         _pdf_gcs_uri  = None
@@ -2945,13 +3126,16 @@ async def run_scheduled_analyses():
     Blocks until all pipelines complete (Cloud Run stays alive).
     """
     scheduled = CONFIG.get("scheduled_runs", {})
-    equity_tickers = scheduled.get("equity_tickers", [])
-    macro_topics = scheduled.get("macro_topics", [])
+    equity_tickers = scheduled.get("equity_tickers", []) or []
+    # Canadian (TSX/TSXV) tickers run through the same equity pipeline —
+    # detect_exchange() routes them to the Canadian data sources.
+    canadian_tickers = scheduled.get("canadian_tickers", []) or []
+    macro_topics = scheduled.get("macro_topics", []) or []
 
     results = []
     timestamp = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
 
-    for ticker in equity_tickers:
+    for ticker in list(equity_tickers) + list(canadian_tickers):
         run_id = f"equity-{ticker.lower()}-scheduled-{timestamp}"
         try:
             await asyncio.wait_for(

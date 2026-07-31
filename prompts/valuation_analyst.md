@@ -145,11 +145,13 @@ Vary the two most material DCF drivers (e.g., WACC vs terminal growth, or revenu
 | High A | | | |
 
 ### Additional required content:
-- Public-comps table: growth, gross margin, operating margin, Rule-of-40, EV/Revenue, EV/Gross Profit
+- Public-comps table: growth, gross margin, operating margin, Rule-of-40, EV/Revenue, EV/Gross Profit, EV/EBITDA, P/E, P/FCF vs peers
 - Reverse-DCF: market-implied growth and margins to justify current price; state where you disagree
 - Fair-value band (low/mid/high) with the required 25% Margin of Safety (MOS) to act
+- **12-month price target** (base case) stated explicitly, plus **bull / base / bear price targets** in one row (e.g., "Price targets (12m): Bear $X / Base $Y / Bull $Z")
 - Benchmark current multiple vs 5-year peer percentile
 - State the single variable explaining most valuation dispersion
+- For TSX/TSXV-listed companies (see the EXCHANGE line in the structured data): present all values in CAD (C$) and state the USD/CAD rate used wherever a source provided USD figures
 
 ## Section 21 — Scenarios, Catalysts, and Monitoring Plan
 - Build 12–24 month bear, base, and bull cases with:

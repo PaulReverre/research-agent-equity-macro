@@ -14,6 +14,8 @@ import urllib.request
 import urllib.parse
 from typing import Optional
 
+from tools.http_client import handle_api_errors
+
 # SEC EDGAR requires a User-Agent header identifying who is making the request.
 # Set SEC_USER_AGENT in your config.yaml (google_cloud.sec_user_agent) — deploy.sh
 # passes it to Cloud Run as an env var. Must include a real contact email per SEC policy.
@@ -87,6 +89,7 @@ def _get_cik(ticker: str) -> str:
     raise ValueError(f"Ticker '{ticker}' not found in SEC EDGAR company list.")
 
 
+@handle_api_errors("SEC EDGAR get_recent_filings")
 def get_recent_filings(ticker: str, form_types: Optional[list[str]] = None) -> dict:
     """
     Fetch a list of recent SEC filings for a company.
@@ -163,6 +166,7 @@ def get_recent_filings(ticker: str, form_types: Optional[list[str]] = None) -> d
     }
 
 
+@handle_api_errors("SEC EDGAR get_company_facts")
 def get_company_facts(ticker: str) -> dict:
     """
     Fetch all structured XBRL financial facts for a company from EDGAR.
@@ -189,6 +193,7 @@ def get_company_facts(ticker: str) -> dict:
     }
 
 
+@handle_api_errors("SEC EDGAR get_specific_fact")
 def get_specific_fact(ticker: str, concept: str, taxonomy: str = "us-gaap") -> dict:
     """
     Fetch a specific financial concept from EDGAR XBRL data.
@@ -249,6 +254,7 @@ def get_specific_fact(ticker: str, concept: str, taxonomy: str = "us-gaap") -> d
     }
 
 
+@handle_api_errors("SEC EDGAR get_insider_transactions")
 def get_insider_transactions(ticker: str) -> dict:
     """
     Fetch recent Form 4 insider transaction filings.
