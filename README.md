@@ -137,8 +137,8 @@ User request (ticker or topic)
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/fin-research-agent.git
-cd fin-research-agent
+git clone https://github.com/PaulReverre/research-agent-equity-macro.git
+cd research-agent-equity-macro
 ```
 
 ### 2. Create your config file
@@ -272,8 +272,8 @@ Contributions are welcome. To get started:
 
 ```bash
 # Fork the repo, then clone your fork
-git clone https://github.com/YOUR_USERNAME/fin-research-agent.git
-cd fin-research-agent
+git clone https://github.com/PaulReverre/research-agent-equity-macro.git
+cd research-agent-equity-macro
 
 # Create a virtual environment
 python -m venv .venv
